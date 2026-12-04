@@ -70,7 +70,7 @@ public final class RecoveryService: @unchecked Sendable {
                 WHERE pr.capture_request_id=?
                 """, [.text(payload.requestID)])) ?? []
             if let row = existing.first {
-                if captureFirst {
+                if captureFirst || payload.resetCropSnapshotID != nil {
                     do {
                         guard intent.rootID == payload.sessionID,
                               row["session_id"].stringValue == payload.sessionID,
@@ -130,7 +130,7 @@ public final class RecoveryService: @unchecked Sendable {
                             relativePath: payload.intendedRelativePath, sha256: payload.sha256,
                             width: width, height: height, orientation: orientation,
                             codec: payload.intendedRelativePath.hasSuffix(".png") ? "png" : "jpeg",
-                            colorProfile: nil)
+                            colorProfile: nil, resetCropSnapshotID: payload.resetCropSnapshotID)
                         try trashRepo.updateIntent(id: intent.id, status: .committed)
                         report.committedIntents += 1
                         Log.recovery.info("Recovery: hợp thức hóa shot đã ghi file (\(payload.requestID.prefix(8), privacy: .public))")

@@ -9,7 +9,7 @@ import CoreGraphics
 ///   → crop/placement → mask (rect/rounded/ellipse) → rotate slot → composite.
 public enum CompositeRenderer {
     public static var geometryVersion: Int { 1 }
-    static let renderCacheVersion = 2
+    static let renderCacheVersion = 3
 
     // MARK: - Entry
 
@@ -101,7 +101,6 @@ public enum CompositeRenderer {
         let (s, t) = SlotGeometry.photoTransform(
             sourceWidth: CGFloat(source.width), sourceHeight: CGFloat(source.height),
             slotPixel: slotTopLeft, cropMode: cropMode, placement: placement)
-        let drawnW = CGFloat(source.width) * s
         let drawnH = CGFloat(source.height) * s
         // (t.x, t.y) là góc trên trái của ảnh vẽ trong hệ top-left → đổi sang CI
         let ciX = t.x
@@ -111,7 +110,7 @@ public enum CompositeRenderer {
             .cropped(to: slotRectCI)
 
         if mask.rotates {
-            content = content.transformed(by: mask.rotation).clampedToExtent().cropped(to: mask.bounds)
+            content = content.transformed(by: mask.rotation).cropped(to: mask.bounds)
         }
 
         guard let maskImage = mask.image(in: mask.canvas) else { return nil }

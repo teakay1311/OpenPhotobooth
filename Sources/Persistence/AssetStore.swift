@@ -44,20 +44,34 @@ public final class AssetStore: @unchecked Sendable {
 
         return try db.withTransaction { tx in
             // Dedupe theo sha256
-            let existing = try tx.query("SELECT id, relative_path, width, height FROM assets WHERE sha256 = ?", [.text(sha)])
+            let existing = try tx.query("SELECT id, relative_path, width, height, storage_state FROM assets WHERE sha256 = ?", [.text(sha)])
             if let row = existing.first {
                 let id = row["id"].stringValue
-                try tx.run("""
-                    INSERT OR IGNORE INTO asset_references(asset_id, owner_type, owner_id, purpose)
-                    VALUES(?, ?, ?, ?)
-                    """, [.text(id), .text(ownerType), .text(ownerID), .text(purpose)])
                 let rel = row["relative_path"].stringValue
                 let absURL = try self.layout.absoluteURL(forRelativePath: rel)
+                if row["storage_state"].stringValue == "deleting" {
+                    let expected = layout.rootURL.resolvingSymlinksInPath().appendingPathComponent(rel)
+                    guard rel.hasPrefix("Assets/"), absURL.resolvingSymlinksInPath().path == expected.path,
+                          let values = try? absURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                          values.isRegularFile == true, values.isSymbolicLink != true else {
+                        throw AppError.missingFrameAssets
+                    }
+                    let handle = try FileHandle(forReadingFrom: absURL)
+                    defer { try? handle.close() }
+                    guard try Hashing.sha256Hex(reading: handle) == sha else {
+                        throw AppError.missingFrameAssets
+                    }
+                    try tx.run("UPDATE assets SET storage_state='available' WHERE id=?", [.text(id)])
+                }
                 // Bytes lỡ mất nhưng refs còn → mark quarantined và báo (§16.3), không xóa record
                 if !FileManager.default.fileExists(atPath: absURL.path) {
                     quarantinedID = id   // defer sẽ persist SAU khi transaction rollback
                     throw AppError.missingFrameAssets
                 }
+                try tx.run("""
+                    INSERT OR IGNORE INTO asset_references(asset_id, owner_type, owner_id, purpose)
+                    VALUES(?, ?, ?, ?)
+                    """, [.text(id), .text(ownerType), .text(ownerID), .text(purpose)])
                 return StoredAsset(id: id, sha256: sha, relativePath: rel,
                                    width: row["width"].intValue, height: row["height"].intValue)
             }
@@ -180,38 +194,81 @@ public final class AssetStore: @unchecked Sendable {
     /// Chỉ gọi sau purge; trả về số asset dọn được.
     public func collectGarbage() throws -> Int {
         try queue.sync {
-            let removed = try db.withTransaction { tx in
+            let unreferenced = """
+                NOT EXISTS (SELECT 1 FROM asset_references r WHERE r.asset_id = a.id)
+                AND NOT EXISTS (SELECT 1 FROM frame_revisions f WHERE f.background_asset_id = a.id
+                                OR f.foreground_asset_id = a.id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM operation_intents i
+                    WHERE i.status IN ('prepared','files_staged','files_promoted','rollback_required')
+                      AND (json_extract(CASE WHEN json_valid(i.payload_json) THEN i.payload_json ELSE '{}' END,
+                                        '$.backgroundAssetID') = a.id
+                           OR json_extract(CASE WHEN json_valid(i.payload_json) THEN i.payload_json ELSE '{}' END,
+                                           '$.foregroundAssetID') = a.id)
+                )
+                """
+            let candidates = try db.withTransaction { tx -> [(id: String, url: URL, expectedPath: String)] in
                 let orphans = try tx.query("""
                     SELECT a.id, a.relative_path FROM assets a
-                    WHERE NOT EXISTS (SELECT 1 FROM asset_references r WHERE r.asset_id = a.id)
-                      AND a.storage_state = 'available'
+                    WHERE a.storage_state IN ('available','deleting') AND \(unreferenced)
                     LIMIT 200
                     """)
-                var count = 0
+                var pending: [(String, URL, String)] = []
                 for row in orphans {
                     let id = row["id"].stringValue
                     let rel = row["relative_path"].stringValue
-                    guard rel.hasPrefix("Assets/"), let url = try? layout.absoluteURL(forRelativePath: rel),
-                          url.resolvingSymlinksInPath().path == layout.rootURL.resolvingSymlinksInPath()
-                            .appendingPathComponent(rel).path else { continue }
-                    do {
-                        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                        guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-                        try FileManager.default.removeItem(at: url)
-                    } catch let error as NSError {
-                        guard error.domain == NSCocoaErrorDomain,
-                              [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) else {
-                            Log.store.error("Không thể dọn asset: \(error.localizedDescription, privacy: .private)")
-                            continue
-                        }
-                    }
-                    try tx.run("DELETE FROM assets WHERE id=?", [.text(id)])
-                    count += 1
+                    guard rel.hasPrefix("Assets/"), let url = try? layout.absoluteURL(forRelativePath: rel) else { continue }
+                    let expectedPath = layout.rootURL.resolvingSymlinksInPath().appendingPathComponent(rel).path
+                    guard url.resolvingSymlinksInPath().path == expectedPath else { continue }
+                    // Persist the pending cleanup before touching any bytes. A process exit
+                    // leaves this row retryable instead of orphaning the file forever.
+                    try tx.run("UPDATE assets SET storage_state='deleting' WHERE id=? AND storage_state='available'",
+                               [.text(id)])
+                    pending.append((id, url, expectedPath))
                 }
-                return count
+                return pending
             }
-            if removed > 0 { Log.store.info("Asset GC: dọn \(removed) asset không còn tham chiếu") }
-            return removed
+
+            var removedCount = 0
+            for (id, url, expectedPath) in candidates {
+                do {
+                    let removed = try db.withTransaction { tx in
+                        guard try tx.scalarInt("""
+                            SELECT COUNT(*) FROM assets a
+                            WHERE a.id=? AND a.storage_state='deleting' AND \(unreferenced)
+                            """, [.text(id)]) == 1 else {
+                            try tx.run("UPDATE assets SET storage_state='available' WHERE id=? AND storage_state='deleting'", [.text(id)])
+                            return false
+                        }
+                        let currentURL = URL(fileURLWithPath: url.path)
+                        guard currentURL.resolvingSymlinksInPath().path == expectedPath else {
+                            return false
+                        }
+                        // Keep the SQLite writer lock through file removal. Check foreign
+                        // keys before touching bytes and roll back the row on I/O failure.
+                        do {
+                            let values = try currentURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                            guard values.isRegularFile == true, values.isSymbolicLink != true else { return false }
+                        } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+                            // A previous cleanup may have removed the file before exiting.
+                        }
+                        try tx.run("DELETE FROM assets WHERE id=?", [.text(id)])
+                        do {
+                            try FileManager.default.removeItem(at: currentURL)
+                        } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+                            // No file remains to clean up.
+                        }
+                        return true
+                    }
+                    if removed { removedCount += 1 }
+                } catch let error as CocoaError {
+                    Log.store.error("Không thể dọn asset \(id.prefix(8)): \(error.localizedDescription, privacy: .private)")
+                }
+            }
+            if removedCount > 0 {
+                Log.store.info("Asset GC: dọn \(removedCount) asset không còn tham chiếu")
+            }
+            return removedCount
         }
     }
 

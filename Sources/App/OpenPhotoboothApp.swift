@@ -37,19 +37,30 @@ struct OpenPhotoboothApp: App {
         .windowToolbarStyle(.unified(showsTitle: true))
         .defaultSize(width: 1280, height: 820)
         .commands {
-            if holder.env.launchError == nil {
-                CommandGroup(after: .newItem) {
-                    Button("Màn Chụp") { holder.env.requestNavigation(to: .capture) }
+            NavigationCommands(env: holder.env)
+        }
+    }
+}
+
+private struct NavigationCommands: Commands {
+    @ObservedObject var env: AppEnvironment
+
+    var body: some Commands {
+        if env.launchError == nil {
+            CommandGroup(after: .newItem) {
+                Group {
+                    Button("Màn Chụp") { env.requestNavigation(to: .capture) }
                         .keyboardShortcut("1", modifiers: .command)
-                    Button("Khung ảnh") { holder.env.requestNavigation(to: .frames) }
+                    Button("Khung ảnh") { env.requestNavigation(to: .frames) }
                         .keyboardShortcut("2", modifiers: .command)
-                    Button("Thư viện") { holder.env.requestNavigation(to: .library) }
+                    Button("Thư viện") { env.requestNavigation(to: .library) }
                         .keyboardShortcut("3", modifiers: .command)
-                    Button("Thùng rác") { holder.env.requestNavigation(to: .trash) }
+                    Button("Thùng rác") { env.requestNavigation(to: .trash) }
                         .keyboardShortcut("4", modifiers: .command)
-                    Button("Cài đặt") { holder.env.requestNavigation(to: .settings) }
+                    Button("Cài đặt") { env.requestNavigation(to: .settings) }
                         .keyboardShortcut(",", modifiers: .command)
                 }
+                .disabled(env.showFullscreen)
             }
         }
     }

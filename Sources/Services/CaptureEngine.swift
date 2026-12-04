@@ -101,6 +101,10 @@ public final class CaptureEngine: ObservableObject {
     }
     private var pendingPhoto: PendingPhoto?
     public var hasPhotoToSave: Bool { pendingPhoto != nil }
+    public var canDiscardFailedCapture: Bool {
+        guard case .recoverableError(_, let captureIndex) = state, let pendingPhoto else { return false }
+        return pendingPhoto.index == captureIndex && [.retake, .additional].contains(pendingPhoto.kind)
+    }
     private var isNavigationSafePointHold = false
     /// Giữ tùy chọn "giữ crop" của lệnh retake đang chạy (§3.3) — bền vững qua route vì nằm trong engine.
     private var pendingRetakeKeepCrop = false
@@ -819,6 +823,39 @@ public final class CaptureEngine: ObservableObject {
                              token: timerToken, retry: pendingPhoto)
     }
 
+    /// Only retake/additional shots may be abandoned after a failed save. Earlier committed
+    /// photos stay untouched, and a request that already committed is treated as saved.
+    public func discardFailedCapture() throws {
+        guard !captureInFlight, case .recoverableError(_, let captureIndex) = state,
+              let pendingPhoto, [.retake, .additional].contains(pendingPhoto.kind),
+              pendingPhoto.index == captureIndex, pendingPhoto.sessionID == session?.id,
+              let snapshotID = snapshot?.id else {
+            throw AppError.invalidState("Chỉ có thể bỏ ảnh retake hoặc ảnh bổ sung chưa lưu")
+        }
+        let sessionID = pendingPhoto.sessionID
+        try trashService.discardUncommittedCapture(
+            sessionID: sessionID, snapshotID: snapshotID, index: pendingPhoto.index,
+            requestID: pendingPhoto.requestID, sha256: Hashing.sha256Hex(pendingPhoto.payload.data),
+            parentToken: sessionLockToken)
+        guard var detail = try sessions.activeCaptureDetail(sessionID: sessionID) else {
+            throw AppError.notFound("Phiên chụp")
+        }
+        // Additional photos may still be missing. Keep that session resumable.
+        if detail.session.status == .paused && detail.missingIndices.isEmpty {
+            try sessions.setStatus(sessionID: sessionID, status: .reviewable)
+            detail.session.status = .reviewable
+            onSessionStatusChanged?(.reviewable)
+        }
+        updateCaptureDetail(detail, reverify: true)
+        self.pendingPhoto = nil
+        lastError = nil
+        lastShotContext = nil
+        pendingRetakeKeepCrop = false
+        timerToken += 1
+        state = .reviewing
+        releaseSessionLock()
+    }
+
     private func performCapture(index: Int, kind: ShotKind, token: Int, retry: PendingPhoto? = nil, expectedSessionID: String? = nil, expectedSnapshotID: String? = nil) async {
         guard token == timerToken, sessionLockToken != nil, !captureInFlight,
               (!isCancellingSession && !hasPhotoToSave) || retry != nil else { return }
@@ -860,21 +897,13 @@ public final class CaptureEngine: ObservableObject {
                 width: payload.actualWidth, height: payload.actualHeight,
                 orientation: payload.orientation, codec: payload.codec,
                 colorProfile: payload.colorProfile,
+                resetCropSnapshotID: kind == .retake && !pendingRetakeKeepCrop ? snap.id : nil,
                 parentToken: sessionLockToken)
             pendingPhoto = nil
+            if kind == .retake { pendingRetakeKeepCrop = false }
             committedShots[index] = revision
             EventBus.shared.post(.shotCommitted(sessionID: session.id, captureIndex: index, photoRevisionID: revision.id))
             onShotCommitted?(index, revision, kind)
-            // §3.3: ảnh retake mới → crop slot về Auto Face (trừ khi người dùng chọn giữ crop)
-            if kind == .retake {
-                for slot in snap.slots where slot.captureIndex == index && !pendingRetakeKeepCrop {
-                    try? sessions.setPlacement(sessionID: session.id, snapshotSlotID: slot.id,
-                                               placement: PhotoPlacement(), cropMode: .autoFace,
-                                               manualOverride: false, expectedSnapshotID: snap.id,
-                                               parentToken: sessionLockToken)
-                }
-                pendingRetakeKeepCrop = false
-            }
 
             if isCancellingSession {
                 cancellation?.savedShotKind = kind

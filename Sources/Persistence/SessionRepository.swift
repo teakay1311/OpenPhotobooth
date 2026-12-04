@@ -327,7 +327,8 @@ public final class SessionRepository: @unchecked Sendable {
     /// Commit một ảnh đã ghi an toàn. Idempotent theo captureRequestID (E-CAP-01, §17.3).
     public func commitPhoto(sessionID: String, captureIndex: Int, requestID: String,
                             relativePath: String, sha256: String, width: Int, height: Int,
-                            orientation: Int, codec: String, colorProfile: String?) throws -> PhotoRevision {
+                            orientation: Int, codec: String, colorProfile: String?,
+                            resetCropSnapshotID: String? = nil) throws -> PhotoRevision {
         try db.withTransaction { tx in
             guard try tx.scalarInt("SELECT COUNT(*) FROM sessions WHERE id=? AND NOT \(Self.hasRootTrashItem)", [.text(sessionID)]) == 1 else {
                 throw AppError.invalidState("Phiên không còn hoạt động")
@@ -364,7 +365,7 @@ public final class SessionRepository: @unchecked Sendable {
             if sRow["status"]?.stringValue == "trashed" || sRow["status"]?.stringValue == "purging" {
                 throw AppError.invalidState("Phiên chụp đã bị đưa vào Thùng rác")
             }
-            if let snapID = sRow["active_frame_snapshot_id"]?.stringValue, !snapID.isEmpty {
+            if resetCropSnapshotID == nil, let snapID = sRow["active_frame_snapshot_id"]?.stringValue, !snapID.isEmpty {
                 let snapRows = try tx.query("SELECT snapshot_json FROM frame_snapshots WHERE id=?", [.text(snapID)])
                 if let json = snapRows.first?["snapshot_json"]?.stringValue,
                    let snapData = json.data(using: .utf8),
@@ -400,6 +401,26 @@ public final class SessionRepository: @unchecked Sendable {
                       colorProfile.map { .text($0) } ?? .null, .text(requestID), .int(rev.capturedAtMs)])
             // Atomic switch con trỏ current (§3.3, §5.5)
             try tx.run("UPDATE session_shots SET current_photo_revision_id=? WHERE id=?", [.text(rev.id), .text(shotID)])
+            if let resetCropSnapshotID {
+                guard session.activeFrameSnapshotID == resetCropSnapshotID else {
+                    throw AppError.invalidState("Khung của phiên đã thay đổi")
+                }
+                let snapshot = try Self.loadSnapshot(resetCropSnapshotID, tx: tx)
+                guard session.captureIndices(in: snapshot).contains(captureIndex) else {
+                    throw AppError.invalidState("Lượt chụp \(captureIndex) không thuộc khung ảnh hiện hành")
+                }
+                for slot in snapshot.slots where slot.captureIndex == captureIndex {
+                    try tx.run("""
+                        INSERT INTO slot_placements(id, session_id, frame_snapshot_id, snapshot_slot_id,
+                            crop_mode, scale, offset_x, offset_y, manual_override, updated_at_ms)
+                        VALUES(?,?,?,?,?,1,0,0,0,?)
+                        ON CONFLICT(session_id, frame_snapshot_id, snapshot_slot_id) DO UPDATE SET
+                            crop_mode=excluded.crop_mode, scale=1, offset_x=0, offset_y=0,
+                            manual_override=0, updated_at_ms=excluded.updated_at_ms
+                        """, [.text(IDFactory.new()), .text(sessionID), .text(resetCropSnapshotID),
+                              .text(slot.id), .text(CropMode.autoFace.rawValue), .int(Time.nowMs())])
+                }
+            }
             // Update index phiên: next chưa chụp (giới hạn required để hiện đủ N)
             let newStatus = SessionStatus(rawValue: sRow["status"].stringValue) ?? .inProgress
             if newStatus == .inProgress {

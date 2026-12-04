@@ -293,6 +293,10 @@ public struct CaptureView: View {
             .disabled(env.engine.pauseRequested)
         case .recoverableError where !env.engine.hasPhotoToSave:
             Button("Chọn camera") { Task { await vm.refreshCameraState() } }
+        case .recoverableError where env.engine.hasPhotoToSave:
+            if env.engine.canDiscardFailedCapture {
+                Button("Bỏ ảnh chưa lưu") { vm.discardFailedCapture() }
+            }
         default:
             EmptyView()
         }

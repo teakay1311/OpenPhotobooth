@@ -67,8 +67,12 @@ public final class TrashRepository: @unchecked Sendable {
 
     public func expired(nowMs: Int64, limit: Int = 20) throws -> [TrashItem] {
         try db.query("""
-            SELECT * FROM trash_items WHERE status='trashed' AND expires_at_ms <= ?
-            ORDER BY expires_at_ms LIMIT ?
+            SELECT t.* FROM trash_items t
+            WHERE t.status='trashed' AND t.expires_at_ms <= ?
+              AND NOT (t.root_type='photo' AND EXISTS (
+                  SELECT 1 FROM trash_items parent
+                  WHERE parent.root_type='session' AND parent.root_id=t.original_parent_id))
+            ORDER BY t.expires_at_ms LIMIT ?
             """, [.int(nowMs), .int(Int64(limit))]).map(Self.item(from:))
     }
 

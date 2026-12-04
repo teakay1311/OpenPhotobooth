@@ -74,6 +74,7 @@ final class SessionCancellationTests: XCTestCase {
         XCTAssertTrue(try env.trashRepo.list().isEmpty)
     }
 
+    #if DEBUG
     func testCountdownHoldReturnsToRemainingTimeAndCanCancelWithoutPhotos() async throws {
         let (env, _, session, _) = try await setup(mode: .automatic, countdown: 2)
         let engine = env.engine
@@ -95,6 +96,7 @@ final class SessionCancellationTests: XCTestCase {
         XCTAssertNotNil(try env.trashRepo.find(rootType: .session, rootID: session.id))
         XCTAssertTrue(try env.sessions.getDetail(sessionID: session.id)?.currentRevisions().isEmpty == true)
     }
+    #endif
 
     func testIntermissionHoldAndCameraDisconnectReturnPaused() async throws {
         let (env, camera, session, _) = try await setup(mode: .automatic, interval: 2)

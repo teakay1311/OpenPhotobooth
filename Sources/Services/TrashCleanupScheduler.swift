@@ -56,8 +56,8 @@ public final class TrashCleanupScheduler: @unchecked Sendable {
         defer {
             lock.lock(); running = false; lock.unlock()
         }
-        clockSanity.observe(clock: clock)
-        if clockSanity.isAutoPurgeFrozen && !manual {
+        let sample = clockSanity.sample(clock: clock)
+        if sample.frozen && !manual {
             Log.trash.warning("Tự động dọn rác bị đóng băng do đồng hồ bất thường (E-TRS-04)")
             lock.lock()
             let shouldWarn = !hasWarnedFrozen
@@ -67,16 +67,16 @@ public final class TrashCleanupScheduler: @unchecked Sendable {
                 EventBus.shared.post(.settingsChanged(key: "trashAutoCleanFrozen"))
             }
             return nil
-        } else if !clockSanity.isAutoPurgeFrozen {
+        } else if !sample.frozen {
             lock.lock()
             hasWarnedFrozen = false
             lock.unlock()
         }
-        let now = Time.nowMs(clock)
+        let now = Time.ms(sample.wall)
         guard let expired = try? trashRepo.expired(nowMs: now, limit: 20) else { return nil }
         guard !expired.isEmpty else { return TrashService.PurgeReport() }
         // Batch nhỏ + yield cho CameraService (§12.5)
-        let report = trashService.purgeAll(items: expired, onlyExpired: true)
+        let report = trashService.purgeAll(items: expired, expiryCutoffMs: now)
         if report.success > 0 {
             EventBus.shared.post(.trashChanged)
         }

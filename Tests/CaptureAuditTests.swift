@@ -19,6 +19,7 @@ final class CaptureAuditTests: XCTestCase {
     }
 
     // MARK: - T01 · Chặn tại engine
+    #if DEBUG
     func testT01_AdoptSessionRejectionWhenBusy() async throws {
         let env = AppEnvironment(inMemory: true)
         await env.boot()
@@ -71,6 +72,7 @@ final class CaptureAuditTests: XCTestCase {
         env.engine.releaseSafePointHold()
         print("AUDIT-T01: Engine rejected session adoption across all busy states cleanly.")
     }
+    #endif
 
     // MARK: - T02 · Không ghi nhầm phiên
     func testT02_NoCrossSessionPhotoPollution() async throws {
@@ -117,6 +119,7 @@ final class CaptureAuditTests: XCTestCase {
     }
 
     // MARK: - T03 · Đổi phiên sau dừng an toàn
+    #if DEBUG
     func testT03_AdoptAfterSafePauseAndTimerInvalidation() async throws {
         let env = AppEnvironment(inMemory: true)
         await env.boot()
@@ -149,6 +152,7 @@ final class CaptureAuditTests: XCTestCase {
         env.engine.cancelCountdown()
         print("AUDIT-T03: Safe pause and adoption with timer invalidation verified.")
     }
+    #endif
 
     // MARK: - T04 · Banner và các điểm gọi an toàn
     func testT04_BannerActionGuardAndConcurrency() async throws {

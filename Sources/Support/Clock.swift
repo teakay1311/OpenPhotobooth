@@ -24,33 +24,40 @@ public final class TestClock: AppClock, @unchecked Sendable {
 /// So wall-clock với monotonic elapsed; lệch bất thường > 24 giờ ⇒ đóng băng tự động dọn rác.
 public final class ClockSanityMonitor: @unchecked Sendable {
     private let lock = NSLock()
-    private var wallAtStart: Date
-    private var startUptime: Double
+    private let wallAtStart: Date
+    private let monotonicAtStart: ContinuousClock.Instant
+    private let monotonicNow: @Sendable () -> ContinuousClock.Instant
     private var frozen = false
     public static let anomalyThresholdSeconds: Double = 86_400
 
-    public init(clock: AppClock = SystemClock.shared) {
+    public convenience init(clock: AppClock = SystemClock.shared) {
+        self.init(clock: clock, monotonicNow: { ContinuousClock.now })
+    }
+
+    init(clock: AppClock, monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant) {
         wallAtStart = clock.now()
-        startUptime = ProcessInfo.processInfo.systemUptime
+        monotonicAtStart = monotonicNow()
+        self.monotonicNow = monotonicNow
     }
 
     public func observe(clock: AppClock = SystemClock.shared) {
+        _ = sample(clock: clock)
+    }
+
+    func sample(clock: AppClock) -> (wall: Date, frozen: Bool) {
         lock.lock(); defer { lock.unlock() }
-        let elapsedMonotonic = ProcessInfo.processInfo.systemUptime - startUptime
-        let elapsedWall = clock.now().timeIntervalSince(wallAtStart)
-        if abs(elapsedWall - elapsedMonotonic) > Self.anomalyThresholdSeconds {
-            frozen = true
+        let wall = clock.now()
+        let elapsed = monotonicAtStart.duration(to: monotonicNow()).components
+        let elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+        let drift = wall.timeIntervalSince(wallAtStart) - elapsedSeconds
+        let shouldFreeze = abs(drift) > Self.anomalyThresholdSeconds
+        if shouldFreeze && !frozen {
             Log.trash.warning("Đồng hồ hệ thống thay đổi bất thường — tạm dừng tự dọn rác (E-TRS-04)")
-        } else {
-            // Rebase định kỳ: systemUptime KHÔNG tính thời gian máy ngủ — nếu không rebase,
-            // chênh lệch tích lũy theo tổng thời gian sleep sẽ vượt ngưỡng và đóng băng nhầm (E-TRS-04).
-            wallAtStart = clock.now()
-            startUptime = ProcessInfo.processInfo.systemUptime
-            if frozen {
-                frozen = false
-                Log.trash.info("Đồng hồ trở lại bình thường — tiếp tục tự dọn rác")
-            }
+        } else if !shouldFreeze && frozen {
+            Log.trash.info("Đồng hồ trở lại bình thường — tiếp tục tự dọn rác")
         }
+        frozen = shouldFreeze
+        return (wall, frozen)
     }
 
     public var isAutoPurgeFrozen: Bool {

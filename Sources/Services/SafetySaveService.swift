@@ -26,6 +26,7 @@ public final class SafetySaveService: @unchecked Sendable {
         var intendedRelativePath: String
         var tempRelativePath: String
         var sha256: String
+        var resetCropSnapshotID: String? = nil
     }
 
     /// Ghi ảnh gốc an toàn theo 7 bước §10.2. Trả về PhotoRevision đã commit.
@@ -33,6 +34,7 @@ public final class SafetySaveService: @unchecked Sendable {
                           payloadData: Data, requestID: String,
                           width: Int, height: Int, orientation: Int,
                           codec: String, colorProfile: String?,
+                          resetCropSnapshotID: String? = nil,
                           parentToken: OperationCoordinator.OperationToken? = nil) async throws -> PhotoRevision {
         // L7: Tái sử dụng OperationCoordinator với khóa nguyên tử session:<id>
         let opToken = try coordinator.acquire(key: "session:\(sessionID)", reason: "SafetySave: saving photo", parentToken: parentToken)
@@ -78,7 +80,8 @@ public final class SafetySaveService: @unchecked Sendable {
             let relative = "Sessions/\(sessionID)/Originals/\(IDFactory.new()).\(ext)"
             payloadObj = SavePhotoIntentPayload(sessionID: sessionID, captureIndex: captureIndex,
                                                 requestID: requestID, intendedRelativePath: relative,
-                                                tempRelativePath: relative + ".partial", sha256: sha)
+                                                tempRelativePath: relative + ".partial", sha256: sha,
+                                                resetCropSnapshotID: resetCropSnapshotID)
             let payloadJSON = String(decoding: try JSONEncoder().encode(payloadObj), as: UTF8.self)
             intent = try trashRepo.createIntent(opType: "savePhoto", rootID: sessionID, payloadJSON: payloadJSON)
         }
@@ -116,7 +119,8 @@ public final class SafetySaveService: @unchecked Sendable {
                 sessionID: sessionID, captureIndex: captureIndex, requestID: requestID,
                 relativePath: intendedRel, sha256: payloadObj.sha256,
                 width: width, height: height, orientation: orientation,
-                codec: codec, colorProfile: colorProfile)
+                codec: codec, colorProfile: colorProfile,
+                resetCropSnapshotID: payloadObj.resetCropSnapshotID)
             try trashRepo.updateIntent(id: intent.id, status: .committed)
 
             // Bước 6/7: publish event ở caller; dọn intent cũ để background

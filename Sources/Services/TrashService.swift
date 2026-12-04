@@ -155,7 +155,7 @@ public final class TrashService: @unchecked Sendable {
     }
 
     private func resolvePendingCapture(_ pending: PendingCapture, sessionID: String) throws
-        -> (intentID: String?, discarded: DiscardedCapture?) {
+        -> (intentID: String?, committed: Bool, discarded: DiscardedCapture?) {
         let intent = try trashRepo.savePhotoIntent(sessionID: sessionID, requestID: pending.requestID)
         let row = try db.query("""
             SELECT s.session_id, s.capture_index, r.relative_path, r.sha256
@@ -172,9 +172,9 @@ public final class TrashService: @unchecked Sendable {
                   Hashing.sha256Hex(fileURL: url) == pending.sha256 else {
                 throw AppError.ioFailure("Không xác minh được tệp của ảnh đã ghi nhận")
             }
-            return (intent?.id, nil)
+            return (intent?.id, true, nil)
         }
-        guard let intent else { return (nil, nil) }
+        guard let intent else { return (nil, false, nil) }
         let saved = try JSONDecoder().decode(SafetySaveService.SavePhotoIntentPayload.self, from: Data(intent.payloadJSON.utf8))
         guard saved.sessionID == sessionID, saved.captureIndex == pending.index,
               saved.requestID == pending.requestID, saved.sha256 == pending.sha256,
@@ -188,7 +188,50 @@ public final class TrashService: @unchecked Sendable {
                 throw AppError.invalidState("Tệp đã được liên kết với một ảnh đã lưu")
             }
         }
-        return (intent.id, DiscardedCapture(originalPaths: paths))
+        return (intent.id, false, DiscardedCapture(originalPaths: paths))
+    }
+
+    /// Discard a retake/additional capture that failed before its photo revision committed.
+    /// Committed shots remain untouched, including a request that won the race with this call.
+    func discardUncommittedCapture(sessionID: String, snapshotID: String,
+                                   index: Int, requestID: String, sha256: String,
+                                   parentToken: OperationCoordinator.OperationToken?) throws {
+        try withRootLock("session:\(sessionID)", parentToken: parentToken) {
+            guard let session = try db.query("SELECT * FROM sessions WHERE id=?", [.text(sessionID)]).first,
+                  session["active_frame_snapshot_id"].stringValue == snapshotID,
+                  ["draft", "in_progress", "paused", "reviewable", "completed"].contains(session["status"].stringValue),
+                  try trashRepo.find(rootType: .session, rootID: sessionID) == nil else {
+                throw AppError.invalidState("Phiên không còn đủ điều kiện bỏ ảnh chưa lưu")
+            }
+            let pending = PendingCapture(index: index, requestID: requestID, sha256: sha256)
+            let resolved = try resolvePendingCapture(pending, sessionID: sessionID)
+            if let discarded = resolved.discarded {
+                for path in discarded.originalPaths {
+                    let url = try captureOriginalURL(path, sessionID: sessionID)
+                    guard let values = try fileValues(url) else { continue }
+                    guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                        throw AppError.ioFailure("Không xác minh được tệp ảnh chưa lưu")
+                    }
+                    let handle = try FileHandle(forReadingFrom: url)
+                    defer { try? handle.close() }
+                    if try Hashing.sha256Hex(reading: handle) == sha256 {
+                        try FileManager.default.removeItem(at: url)
+                    } else {
+                        guard try isSessionDirectory(layout.quarantineDir) else {
+                            throw AppError.ioFailure("Không tìm thấy thư mục cách ly ảnh")
+                        }
+                        let quarantine = layout.quarantineDir.appendingPathComponent(
+                            "\(IDFactory.new())-\(url.lastPathComponent)")
+                        try FileManager.default.moveItem(at: url, to: quarantine)
+                    }
+                }
+            }
+            if let intentID = resolved.intentID {
+                try trashRepo.updateIntent(id: intentID,
+                                           status: resolved.committed ? .committed : .failed,
+                                           error: resolved.committed ? nil : "Người dùng bỏ ảnh chưa lưu")
+            }
+        }
     }
 
     private func captureOriginalURL(_ path: String, sessionID: String) throws -> URL {
@@ -604,13 +647,13 @@ public final class TrashService: @unchecked Sendable {
     // MARK: - Purge (§12.5, §12.6, §3.3)
 
     public func purgeResult(_ item: TrashItem) -> ItemOperationResult {
-        purgeResult(item, onlyExpired: false)
+        purgeResult(item, expiryCutoffMs: nil)
     }
 
-    private func purgeResult(_ item: TrashItem, onlyExpired: Bool) -> ItemOperationResult {
+    private func purgeResult(_ item: TrashItem, expiryCutoffMs: Int64?) -> ItemOperationResult {
         do {
             return try withRootLock(try operationKey(for: item)) {
-                return try purgeLocked(item, onlyExpired: onlyExpired)
+                return try purgeLocked(item, expiryCutoffMs: expiryCutoffMs)
             }
         } catch AppError.invalidState(let reason) {
             return .skipped(reason: reason)
@@ -619,9 +662,9 @@ public final class TrashService: @unchecked Sendable {
         }
     }
 
-    private func purgeLocked(_ item: TrashItem, onlyExpired: Bool) throws -> ItemOperationResult {
+    private func purgeLocked(_ item: TrashItem, expiryCutoffMs: Int64?) throws -> ItemOperationResult {
         let fresh = try currentItem(item)
-        if onlyExpired, fresh.status != .trashed || fresh.expiresAtMs > Time.nowMs(clock) {
+        if let expiryCutoffMs, fresh.status != .trashed || fresh.expiresAtMs > expiryCutoffMs {
             return .skipped(reason: "Mục chưa đủ điều kiện tự động dọn")
         }
         let paths = try purgePaths(fresh, allowMissing: fresh.status == .purgeFailed)
@@ -1163,13 +1206,13 @@ public final class TrashService: @unchecked Sendable {
     }
 
     public func purgeAll(items: [TrashItem]) -> PurgeReport {
-        purgeAll(items: items, onlyExpired: false)
+        purgeAll(items: items, expiryCutoffMs: nil)
     }
 
-    func purgeAll(items: [TrashItem], onlyExpired: Bool) -> PurgeReport {
+    func purgeAll(items: [TrashItem], expiryCutoffMs: Int64?) -> PurgeReport {
         var report = PurgeReport()
         for item in items {
-            switch purgeResult(item, onlyExpired: onlyExpired) {
+            switch purgeResult(item, expiryCutoffMs: expiryCutoffMs) {
             case .processed:
                 report.success += 1
             case .skipped(let reason):
@@ -1230,7 +1273,7 @@ extension TrashService {
                         report.scopeChanged = true
                         return .skipped(reason: "Phạm vi đã thay đổi; cần xác nhận lại")
                     }
-                    return try purgeLocked(fresh, onlyExpired: false)
+                    return try purgeLocked(fresh, expiryCutoffMs: nil)
                 }
                 report.results[target.id] = result
                 if result == .processed {

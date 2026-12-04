@@ -82,6 +82,7 @@ final class AcceptanceMatrixTests: XCTestCase {
         return (fresh, snapshot, revs)
     }
 
+    #if DEBUG
     @MainActor
     func testPB01StaleCaptureCannotReviveSessionMovedToTrash() async throws {
         let setup = try await createCompleted4PhotoSession()
@@ -94,6 +95,7 @@ final class AcceptanceMatrixTests: XCTestCase {
         XCTAssertEqual(try env.sessions.getSession(id: setup.session.id)?.status, .trashed)
         XCTAssertFalse(FileManager.default.fileExists(atPath: env.layout.sessionDir(setup.session.id).path))
     }
+    #endif
 
     @MainActor
     func testPB02ExplicitAutoFaceCommitsNewPlacementAndCanUndo() async throws {

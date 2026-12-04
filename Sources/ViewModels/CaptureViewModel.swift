@@ -349,6 +349,15 @@ public final class CaptureViewModel: ObservableObject {
         }
     }
 
+    public func discardFailedCapture() {
+        do {
+            try engine.discardFailedCapture()
+        } catch {
+            lastError = (error as? AppError) ?? .ioFailure(error.localizedDescription)
+            env.showToast(lastError?.message ?? "Không thể bỏ ảnh chưa lưu", kind: .warning)
+        }
+    }
+
     /// Xử lý phím Esc hủy đếm ngược hoặc thoát an toàn (AG-2).
     public func handleExitCommand() {
         guard !engine.isCancellingSession else { return }

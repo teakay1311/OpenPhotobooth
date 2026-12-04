@@ -13,8 +13,9 @@ public enum IDFactory {
 /// Thời gian lưu milliseconds UTC (§16.1). Display dùng locale máy.
 public enum Time {
     public static func nowMs(_ clock: AppClock = SystemClock.shared) -> Int64 {
-        Int64(clock.now().timeIntervalSince1970 * 1000.0)
+        ms(clock.now())
     }
+    static func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000.0) }
     public static func date(ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000.0) }
 }
 

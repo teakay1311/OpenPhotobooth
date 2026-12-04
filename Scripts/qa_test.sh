@@ -14,4 +14,4 @@ xcodegen generate --spec project.yml
 exec xcodebuild -project OpenPhotobooth.xcodeproj -scheme OpenPhotobooth \
     -destination 'platform=macOS' -parallel-testing-enabled NO \
     -derivedDataPath "$qa_root/DerivedData" -resultBundlePath "$qa_root/QA.xcresult" \
-    'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) PHOTOBOOTH_QA_HOST' "$@" test
+    ENABLE_TESTABILITY=YES 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) PHOTOBOOTH_QA_HOST' "$@" test

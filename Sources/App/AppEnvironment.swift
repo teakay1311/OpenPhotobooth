@@ -546,6 +546,7 @@ public final class AppEnvironment: ObservableObject {
 
     /// Điểm yêu cầu điều hướng thống nhất có bảo vệ an toàn chụp ảnh và Frame Editor (D2-A10, NAV-01, NAV-02, H-B4)
     public func requestNavigation(to targetRoute: ScreenRoute) {
+        guard !showFullscreen else { return }
         guard !frameEditorIsSaving else { return }
         guard !engine.isCancellingSession, targetRoute != route else { return }
         if targetRoute != .settings {
