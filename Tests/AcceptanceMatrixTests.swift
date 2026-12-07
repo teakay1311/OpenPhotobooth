@@ -24,6 +24,16 @@ final class AcceptanceMatrixTests: XCTestCase {
         }
     }
 
+    // Bookmark resolution may spell the same temporary directory as /private/var.
+    // Canonicalize the parent only: preserve the exact selected filename.
+    private func finderPath(_ url: URL) -> String {
+        let parent = url.deletingLastPathComponent().path
+        guard let canonical = realpath(parent, nil) else { return url.path }
+        defer { free(canonical) }
+        return URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
+            .appendingPathComponent(url.lastPathComponent).path
+    }
+
     // Helper: Tạo ảnh test màu đơn sắc
     private func createSampleImageData(width: Int = 400, height: Int = 400, color: CGColor = CGColor(red: 0.8, green: 0.2, blue: 0.3, alpha: 1.0)) -> Data {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -427,7 +437,7 @@ final class AcceptanceMatrixTests: XCTestCase {
         await sheet.runExport()
         let validURL = try XCTUnwrap(sheet.lastResultURL)
         await sheet.revealResult()?.value
-        XCTAssertEqual(finderURL, validURL)
+        XCTAssertEqual(finderURL.map(finderPath), finderPath(validURL))
         let previous = try XCTUnwrap(env.sessions.listExportRecords(sessionID: setup.session.id).first)
         XCTAssertEqual(previous.destinationDisplayPath, validURL.path)
         XCTAssertEqual(previous.sha256, Hashing.sha256Hex(fileURL: validURL))
@@ -559,7 +569,7 @@ final class AcceptanceMatrixTests: XCTestCase {
         env.shareService.revealInFinderHook = { revealed.append($0) }
         defer { env.shareService.revealInFinderHook = nil }
         await sheet.revealResult()?.value
-        XCTAssertEqual(revealed, [url])
+        XCTAssertEqual(revealed.map(finderPath), [finderPath(url)])
         XCTAssertNil(sheet.finderWarning)
 
         let request = ExportService.ExportRequest(sessionID: second.session.id, format: .png, quality: 95,
@@ -569,7 +579,7 @@ final class AcceptanceMatrixTests: XCTestCase {
         XCTAssertNotEqual(replacement.sha256, original.sha256)
         XCTAssertEqual(replacement.sha256, Hashing.sha256Hex(fileURL: url))
         await sheet.revealResult()?.value
-        XCTAssertEqual(revealed, [url])
+        XCTAssertEqual(revealed.map(finderPath), [finderPath(url)])
         XCTAssertEqual(sheet.finderWarning, "Tệp xuất đã bị thay thế hoặc chỉnh sửa")
         print("QA-SHEET-FINDER firstSHA=\(original.sha256 ?? "") onDiskSHA=\(replacement.sha256 ?? "") blocked=true")
 
@@ -586,7 +596,7 @@ final class AcceptanceMatrixTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         await sheet.revealResult()?.value
         XCTAssertEqual(sheet.finderWarning, "Không thể truy cập tệp xuất")
-        XCTAssertEqual(revealed, [url])
+        XCTAssertEqual(revealed.map(finderPath), [finderPath(url)])
         XCTAssertEqual(try env.sessions.listExportRecords(sessionID: first.session.id), [original])
     }
 
@@ -633,12 +643,12 @@ final class AcceptanceMatrixTests: XCTestCase {
         env.shareService.revealInFinderHook = { revealed.append($0) }
         defer { env.shareService.revealInFinderHook = nil }
         await sheet.revealResult()?.value
-        XCTAssertEqual(revealed, [file])
+        XCTAssertEqual(revealed.map(finderPath), [finderPath(file)])
         XCTAssertNil(sheet.finderWarning)
 
         try createSampleImageData(color: CGColor(red: 0, green: 1, blue: 0, alpha: 1)).write(to: file, options: .atomic)
         await sheet.revealResult()?.value
-        XCTAssertEqual(revealed, [file])
+        XCTAssertEqual(revealed.map(finderPath), [finderPath(file)])
         XCTAssertEqual(sheet.finderWarning, "Tệp xuất đã bị thay thế hoặc chỉnh sửa")
         XCTAssertTrue(sheet.historySaveFailed)
         XCTAssertEqual(sheet.historyWarning, warning)
@@ -703,7 +713,7 @@ final class AcceptanceMatrixTests: XCTestCase {
             switch action {
             case "repeat":
                 await sheet.revealResult()?.value
-                XCTAssertEqual(revealed, [firstFile])
+                XCTAssertEqual(revealed.map(finderPath), [finderPath(firstFile)])
             case "export":
                 let newFolder = folder.appendingPathComponent("new", isDirectory: true)
                 try FileManager.default.createDirectory(at: newFolder, withIntermediateDirectories: false)
@@ -719,7 +729,7 @@ final class AcceptanceMatrixTests: XCTestCase {
             release.signal()
             await first.value
             await fulfillment(of: [cancelled], timeout: 3)
-            XCTAssertEqual(revealed, action == "repeat" ? [firstFile] : [])
+            XCTAssertEqual(revealed.map(finderPath), action == "repeat" ? [finderPath(firstFile)] : [])
             XCTAssertNil(sheet.finderWarning)
             if action == "export" {
                 XCTAssertNil(try env.trashRepo.bookmark(id: firstBookmarkID))
