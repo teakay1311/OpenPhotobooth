@@ -70,10 +70,8 @@ public struct FrameEditorView: View {
             }
         }
         .onDisappear {
-            if imported != nil {
-                vm.discardImportedFrame()
-                return
-            }
+            vm.discardEditor()
+            if imported != nil { return }
             env.frameEditorDraft = nil
             env.frameEditorHasChanges = false
             env.frameEditorSaveHandler = nil
@@ -97,19 +95,17 @@ public struct FrameEditorView: View {
             PrimaryButton(title: "Lưu", systemImage: "checkmark",
                           disabledReason: vm.canSave ? nil : (vm.isValidating ? "Đang kiểm tra ô ảnh…" : (vm.hasAnyChanges ? "Hãy kiểm tra các vấn đề của khung" : "Chưa có thay đổi"))) {
                 if let onImportFinished {
-                    do {
-                        if let input = try vm.importedClarityInput() { importClarity = input }
-                        else {
-                            guard !savingImport else { return }
-                            savingImport = true
-                            Task {
-                                let frame = await vm.saveImportedFrame()
-                                savingImport = false
-                                if let frame { onImportFinished(frame) }
-                            }
+                    guard !savingImport else { return }
+                    savingImport = true
+                    Task {
+                        defer { savingImport = false }
+                        await vm.flushNumericDrafts()
+                        do {
+                            if let input = try vm.importedClarityInput() { importClarity = input }
+                            else if let frame = await vm.saveImportedFrame() { onImportFinished(frame) }
+                        } catch {
+                            env.showToast((error as? AppError)?.message ?? error.localizedDescription, kind: .warning)
                         }
-                    } catch {
-                        env.showToast((error as? AppError)?.message ?? error.localizedDescription, kind: .warning)
                     }
                 } else {
                     Task { if await vm.save() { env.closeFrameEditor() } }
@@ -240,26 +236,24 @@ public struct FrameEditorView: View {
         .padding(12)
     }
 
+    private func numericRow(_ label: String, slotID: String, field: FrameEditorViewModel.NumericField) -> some View {
+        NumericRow(label: label, text: Binding(
+            get: { vm.numericText(slotID: slotID, field: field) },
+            set: { vm.setNumericText($0, slotID: slotID, field: field) }),
+            onCommit: { vm.commitNumericDrafts(slotID: slotID, field: field) },
+            onRevert: { vm.revertNumericDraft(slotID: slotID, field: field) })
+    }
+
     @ViewBuilder private var slotInspector: some View {
         if let sel = vm.selectedSlotID, let slot = vm.slots.first(where: { $0.id == sel }) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Ô #\(slot.zOrder + 1)").font(.headline)
                 Text("Tọa độ chuẩn hóa (0.0 – 1.0 theo canvas)").font(.caption2).foregroundStyle(.secondary)
-                NumericRow(label: "X (0–1)", value: slot.x) { v in
-                    var s = slot; s.x = v; vm.updateSlotFromInspector(s)
-                }
-                NumericRow(label: "Y (0–1)", value: slot.y) { v in
-                    var s = slot; s.y = v; vm.updateSlotFromInspector(s)
-                }
-                NumericRow(label: "Rộng W (0–1)", value: slot.width) { v in
-                    var s = slot; s.width = max(v, 0.01); vm.updateSlotFromInspector(s)
-                }
-                NumericRow(label: "Cao H (0–1)", value: slot.height) { v in
-                    var s = slot; s.height = max(v, 0.01); vm.updateSlotFromInspector(s)
-                }
-                NumericRow(label: "Rotation°", value: slot.rotationDegrees, range: -180...180) { v in
-                    var s = slot; s.rotationDegrees = v; vm.updateSlotFromInspector(s)
-                }
+                numericRow("X (0–1)", slotID: slot.id, field: .x)
+                numericRow("Y (0–1)", slotID: slot.id, field: .y)
+                numericRow("Rộng W (0–1)", slotID: slot.id, field: .width)
+                numericRow("Cao H (0–1)", slotID: slot.id, field: .height)
+                numericRow("Rotation°", slotID: slot.id, field: .rotation)
                 Stepper(value: Binding(get: { slot.captureIndex },
                                        set: { var s = slot; s.captureIndex = $0; vm.updateSlotFromInspector(s) }),
                         in: 1...ResourceLimits.maxCaptureIndices) {
@@ -365,10 +359,9 @@ public struct FrameEditorView: View {
 
 struct NumericRow: View {
     var label: String
-    var value: Double
-    var range: ClosedRange<Double> = -1...2
-    var onChange: (Double) -> Void
-    @State private var text = ""
+    @Binding var text: String
+    var onCommit: () -> Void
+    var onRevert: () -> Void
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -377,26 +370,13 @@ struct NumericRow: View {
             TextField(label, text: $text)
                 .textFieldStyle(.roundedBorder)
                 .focused($focused)
-                .onAppear { text = String(format: "%.3f", value) }
-                .onChange(of: value) { newValue in
-                    if !focused { text = String(format: "%.3f", newValue) }
-                }
-                .onSubmit { commit() }
-                .onExitCommand { // Esc revert trường đang nhập (§7.4)
-                    text = String(format: "%.3f", value)
+                .onSubmit { onCommit() }
+                .onExitCommand {
+                    onRevert()
                     focused = false
                 }
             Spacer()
         }
-    }
-
-    private func commit() {
-        let normalized = text.replacingOccurrences(of: ",", with: ".")
-        guard let v = Double(normalized), v.isFinite else {
-            text = String(format: "%.3f", value)
-            return
-        }
-        onChange(min(max(v, range.lowerBound), range.upperBound))
     }
 }
 

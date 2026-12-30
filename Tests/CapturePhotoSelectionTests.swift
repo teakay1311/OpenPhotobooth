@@ -1365,7 +1365,7 @@ extension CapturePhotoSelectionTests {
         moved.x = 0.65; moved.y = 0.65
         vm.updateSlotFromInspector(moved)
         XCTAssertEqual(try vm.importedClarityInput()?.edits.count, 0)
-        vm.discardImportedFrame()
+        vm.discardEditor()
         let reopened = FrameEditorViewModel(env: AppEnvironment(inMemory: true))
         reopened.load(imported: draft)
         XCTAssertEqual(try reopened.importedClarityInput()?.edits.map(\.slotID), [a.id, b.id])

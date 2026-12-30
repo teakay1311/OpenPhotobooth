@@ -415,7 +415,11 @@ public final class FrameEditorViewModel: ObservableObject {
     @Published public private(set) var backgroundPlacement: PlacementKind = .aspectFill
     @Published public private(set) var foregroundPlacement: PlacementKind = .aspectFit
     @Published public private(set) var validationIssues: [ValidationIssue] = []
-    @Published public var selectedSlotID: String? = nil
+    @Published public var selectedSlotID: String? = nil {
+        didSet {
+            if oldValue != selectedSlotID, let oldValue { commitNumericDrafts(slotID: oldValue) }
+        }
+    }
     @Published public var hasChanges = false
     @Published public var showGuides = true
     @Published public var snapEnabled = true
@@ -444,6 +448,61 @@ public final class FrameEditorViewModel: ObservableObject {
     /// OwnerKey tạm cho asset nhập trong editor (§6.5). Một phiên editor dùng 1 key,
     /// moveReferences về revision thật khi save.
     private var editorStagingOwnerKey: String = "editor-\(IDFactory.new())"
+    private var isClosed = false
+    @Published private var numericDrafts: [String: [NumericField: String]] = [:]
+
+    enum NumericField: CaseIterable, Hashable {
+        case x, y, width, height, rotation
+        var keyPath: WritableKeyPath<FrameSlot, Double> {
+            switch self {
+            case .x: return \.x
+            case .y: return \.y
+            case .width: return \.width
+            case .height: return \.height
+            case .rotation: return \.rotationDegrees
+            }
+        }
+        var range: ClosedRange<Double> { self == .rotation ? -180...180 : -1...2 }
+    }
+
+    func numericText(slotID: String, field: NumericField) -> String {
+        if let draft = numericDrafts[slotID]?[field] { return draft }
+        return String(format: "%.3f", slots.first { $0.id == slotID }?[keyPath: field.keyPath] ?? 0)
+    }
+
+    func setNumericText(_ text: String, slotID: String, field: NumericField) {
+        guard !isClosed, !isSaving else { return }
+        numericDrafts[slotID, default: [:]][field] = text
+    }
+
+    func revertNumericDraft(slotID: String, field: NumericField) {
+        numericDrafts[slotID]?[field] = nil
+        if numericDrafts[slotID]?.isEmpty == true { numericDrafts[slotID] = nil }
+    }
+
+    func commitNumericDrafts(slotID: String? = nil, field: NumericField? = nil) {
+        var updated = slots
+        for (id, drafts) in numericDrafts where slotID == nil || id == slotID {
+            for property in NumericField.allCases where field == nil || property == field {
+                guard let text = drafts[property] else { continue }
+                revertNumericDraft(slotID: id, field: property)
+                guard let index = updated.firstIndex(where: { $0.id == id }),
+                      let value = Double(text.replacingOccurrences(of: ",", with: ".")), value.isFinite else { continue }
+                var bounded = min(max(value, property.range.lowerBound), property.range.upperBound)
+                if property == .width || property == .height { bounded = max(0.01, bounded) }
+                updated[index][keyPath: property.keyPath] = bounded
+            }
+        }
+        if updated != slots {
+            beginUndoGroup()
+            endUndoGroup(updated)
+        }
+    }
+
+    func flushNumericDrafts() async {
+        commitNumericDrafts()
+        if isValidating, let validationTask { await validationTask.value }
+    }
 
     public var canUndo: Bool { !undoStack.isEmpty }
     public var canRedo: Bool { !redoStack.isEmpty }
@@ -454,13 +513,17 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     public var hasAnyChanges: Bool {
-        hasChanges || hasNameChange
+        hasChanges || hasNameChange || !numericDrafts.isEmpty
     }
 
     public init(env: AppEnvironment) { self.env = env }
-    deinit { validationTask?.cancel() }
+    deinit {
+        validationTask?.cancel()
+        try? env.assets.removeReferences(ownerType: "frame_revision", ownerID: editorStagingOwnerKey)
+    }
 
     func load(imported draft: FrameEditorImportDraft) {
+        isClosed = false
         guard imported == nil else { return }
         do {
             let asset = try env.assets.store(data: draft.data, mediaType: draft.mediaType,
@@ -510,7 +573,14 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     func saveImportedFrame(approvedPNG: Data? = nil, approvedInput: FrameClaritySheet.ImportInput? = nil) async -> Frame? {
-        guard canSave, let imported else { return nil }
+        guard !isSaving else { return nil }
+        isSaving = true
+        defer {
+            isSaving = false
+            if isClosed { try? env.assets.removeReferences(ownerType: "frame_revision", ownerID: editorStagingOwnerKey) }
+        }
+        await flushNumericDrafts()
+        guard !isClosed, isDraftSaveable, let imported else { return nil }
         var draft = FrameRevision(frameID: "", revisionNo: 1, canvasWidth: canvasWidth, canvasHeight: canvasHeight,
                                   backgroundAssetID: backgroundAssetID, foregroundAssetID: foregroundAssetID,
                                   backgroundColorHex: backgroundColorHex, backgroundPlacement: backgroundPlacement,
@@ -555,11 +625,17 @@ public final class FrameEditorViewModel: ObservableObject {
         }
     }
 
-    func discardImportedFrame() {
-        try? env.assets.removeReferences(ownerType: "frame_revision", ownerID: editorStagingOwnerKey)
+    func discardEditor() {
+        isClosed = true
+        validationTask?.cancel()
+        validationGeneration += 1
+        numericDrafts.removeAll()
+        if !isSaving { try? env.assets.removeReferences(ownerType: "frame_revision", ownerID: editorStagingOwnerKey) }
     }
 
     public func load(frameID: String?) {
+        isClosed = false
+        numericDrafts.removeAll()
         backgroundImageOrientation = nil
         foregroundImageOrientation = nil
         backgroundAssetID = nil
@@ -642,6 +718,7 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     public func undo() {
+        commitNumericDrafts()
         guard let prev = undoStack.popLast() else { return }
         redoStack.append(slots)
         replaceSlotGeometry(prev)
@@ -650,6 +727,7 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     public func redo() {
+        commitNumericDrafts()
         guard let next = redoStack.popLast() else { return }
         undoStack.append(slots)
         replaceSlotGeometry(next)
@@ -780,6 +858,7 @@ public final class FrameEditorViewModel: ObservableObject {
     // MARK: - Import layer (§6.1)
 
     public func importLayer(url: URL, role: AssetKind) {
+        guard !isClosed else { return }
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -860,13 +939,26 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     public var canSave: Bool {
-        !isSaving && !isValidating && (hasAnyChanges || needsConfigurationSave) && validationIssues.isEmpty && !slots.isEmpty && slots.count <= 12
+        !isSaving && !isValidating && (!numericDrafts.isEmpty || isDraftSaveable)
+    }
+
+    private var isDraftSaveable: Bool {
+        !isValidating && (hasAnyChanges || needsConfigurationSave) && validationIssues.isEmpty && !slots.isEmpty && slots.count <= 12
     }
 
     // MARK: - Save (§6.5 revision mới, không sửa revision cũ, FRM-01)
 
     public func save() async -> Bool {
-        guard canSave, let frame, let expectedRevisionID = originalRevisionID else { return false }
+        guard !isSaving, let frame, let expectedRevisionID = originalRevisionID else { return false }
+        isSaving = true
+        env.frameEditorIsSaving = true
+        defer {
+            isSaving = false
+            env.frameEditorIsSaving = false
+            if isClosed { try? env.assets.removeReferences(ownerType: "frame_revision", ownerID: editorStagingOwnerKey) }
+        }
+        await flushNumericDrafts()
+        guard !isClosed, isDraftSaveable else { return false }
         let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return false }
         let repository = env.frames
@@ -882,9 +974,6 @@ public final class FrameEditorViewModel: ObservableObject {
         draft.backgroundImageOrientation = backgroundImageOrientation
         draft.foregroundImageOrientation = foregroundImageOrientation
         let renameOnly = !hasChanges && hasNameChange && !needsConfigurationSave
-        isSaving = true
-        env.frameEditorIsSaving = true
-        defer { isSaving = false; env.frameEditorIsSaving = false }
         do {
             let committed = try await Task.detached(priority: .userInitiated) { [draft] () throws -> FrameRevision? in
                 if renameOnly { try repository.renameFrame(id: frameID, to: name, expectedRevisionID: expectedRevisionID); return nil }

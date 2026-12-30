@@ -607,4 +607,100 @@ final class AuditPostHermesRegressionTests: XCTestCase {
         XCTAssertThrowsError(try env.assets.collectGarbage())
         XCTAssertEqual(try env.assets.loadData(assetID: foreground), bytes)
     }
+    func testQA06EditorStagingCleanupPreservesSharedAssets() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("UIAuditProbe")
+            .appendingPathComponent("probe-data-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "UIAuditProbe-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let env = AppEnvironment(inMemory: true, customRoot: root, customDefaults: defaults,
+                                 camera: FakeCameraService())
+        XCTAssertNil(env.launchError)
+        let draft = FrameRevision(frameID: "", revisionNo: 1, canvasWidth: 512, canvasHeight: 768,
+                                  backgroundColorHex: "#00000000")
+        let frame = try env.frames.createConfiguredFrame(name: "UI audit normal editor",
+            categoryID: nil, draft: draft, slots: FrameSeeder.slotsFor(spec: .photostrip),
+            stagedOwnerID: IDFactory.new())
+        let oldRevision = frame.currentRevisionID
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 512, height: 768,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(red: 0.12, green: 0.34, blue: 0.56, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 512, height: 768))
+        let bytes = try ExportService.encode(cg: XCTUnwrap(ctx.makeImage()), format: .png, quality: 95)
+        let source = root.appendingPathComponent("layer.png")
+        try bytes.write(to: source)
+
+        env.openFrameEditor(frameID: frame.id)
+        var vm: FrameEditorViewModel? = FrameEditorViewModel(env: env)
+        weak var weakVM = vm
+        vm?.load(frameID: frame.id)
+        vm?.importLayer(url: source, role: .frameBackground)
+        let importedID = try XCTUnwrap(vm?.backgroundAssetID)
+        let asset = try XCTUnwrap(env.assets.assetInfo(assetID: importedID))
+        let assetURL = try env.layout.absoluteURL(forRelativePath: asset.relativePath)
+        let stagedBefore = try env.db.scalarInt("SELECT COUNT(*) FROM asset_references WHERE owner_id LIKE 'editor-%'")
+        XCTAssertEqual(stagedBefore, 1, "Probe must create one editor-only asset reference")
+        env.frameEditorHasChanges = true
+        env.pendingNavigationRoute = .frames
+        env.confirmLeaveFrameEditor()
+        // Mirrors normal FrameEditorView.onDisappear; imported-mode cleanup is intentionally absent.
+        env.frameEditorDraft = nil
+        env.frameEditorHasChanges = false
+        env.frameEditorSaveHandler = nil
+        vm = nil
+        XCTAssertNil(weakVM, "The editor must actually be released before checking cleanup")
+        let collected = try env.assets.collectGarbage()
+        let stagedAfter = try env.db.scalarInt("SELECT COUNT(*) FROM asset_references WHERE owner_id LIKE 'editor-%'")
+        let info: [String: Any] = ["stagedBefore": stagedBefore, "stagedAfter": stagedAfter,
+            "collected": collected, "assetStillExists": FileManager.default.fileExists(atPath: assetURL.path),
+            "frameRevisionUnchanged": try env.frames.getFrame(id: frame.id)?.currentRevisionID == oldRevision]
+        let evidence = try JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys])
+        print("UI_AUDIT_PROBE " + String(decoding: evidence, as: UTF8.self))
+        XCTAssertEqual(stagedAfter, 0, "Discarding a normal editor must release its temporary imported assets")
+        XCTAssertNil(env.assets.assetInfo(assetID: importedID), "Garbage collection must reclaim discarded editor-only assets")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: assetURL.path))
+        XCTAssertEqual(try env.frames.getFrame(id: frame.id)?.currentRevisionID, oldRevision)
+        XCTAssertTrue(try env.db.foreignKeyCheck().isEmpty)
+    }
+
+    func testQA03NumericDraftCommitsThroughEverySavePath() async throws {
+        let env = AppEnvironment(inMemory: true, camera: FakeCameraService())
+        let draft = FrameRevision(frameID: "", revisionNo: 1, canvasWidth: 512, canvasHeight: 768)
+        let frame = try env.frames.createConfiguredFrame(name: "Numeric QA", categoryID: nil, draft: draft,
+            slots: [FrameSlot(captureIndex: 1, x: 0.06, y: 0.06, width: 0.42, height: 0.42),
+                    FrameSlot(captureIndex: 2, x: 0.52, y: 0.52, width: 0.42, height: 0.42)],
+            stagedOwnerID: IDFactory.new())
+        let vm = FrameEditorViewModel(env: env)
+        vm.load(frameID: frame.id)
+        let first = try XCTUnwrap(vm.slots.first?.id)
+        let second = try XCTUnwrap(vm.slots.last?.id)
+        vm.selectedSlotID = first
+        vm.setNumericText("0,100", slotID: first, field: .x)
+        XCTAssertTrue(vm.hasAnyChanges)
+        XCTAssertTrue(vm.canSave)
+        let saved = await vm.save()
+        XCTAssertTrue(saved)
+        let revision = try XCTUnwrap(env.frames.getFrame(id: frame.id)?.currentRevisionID)
+        XCTAssertEqual(try env.frames.getSlots(revisionID: revision).first?.x ?? -1, 0.1, accuracy: 0.0001)
+        let count = try env.db.scalarInt("SELECT COUNT(*) FROM frame_revisions WHERE frame_id=?", [.text(frame.id)])
+        for text in ["", "NaN", "Infinity", "abc"] {
+            vm.setNumericText(text, slotID: first, field: .x)
+            let invalidSaved = await vm.save()
+            XCTAssertFalse(invalidSaved)
+            XCTAssertEqual(vm.numericText(slotID: first, field: .x), "0.100")
+        }
+        XCTAssertEqual(try env.db.scalarInt("SELECT COUNT(*) FROM frame_revisions WHERE frame_id=?", [.text(frame.id)]), count)
+        vm.setNumericText("0.200", slotID: first, field: .x)
+        vm.selectedSlotID = second
+        XCTAssertEqual(vm.slots.first?.x ?? -1, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(vm.slots.last?.x ?? -1, 0.52, accuracy: 0.0001)
+        vm.undo()
+        XCTAssertEqual(vm.slots.first?.x ?? -1, 0.1, accuracy: 0.0001)
+        vm.setNumericText("0.250", slotID: first, field: .x)
+        vm.revertNumericDraft(slotID: first, field: .x)
+        XCTAssertEqual(vm.numericText(slotID: first, field: .x), "0.100")
+    }
 }
