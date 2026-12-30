@@ -18,6 +18,7 @@
 		19F98D4B0E76D7E5CBD4F5F2 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B42FFAB0CBC4A9F1EB08AE0 /* SettingsView.swift */; };
 		1A733F5FE43A916B89E86569 /* FaceAnalysisService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BFE61FBC16AA31A0CCF1D82 /* FaceAnalysisService.swift */; };
 		1C9EAA89AF58116D97FF30B2 /* FakeCameraService.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE3F79C0B6F9F2073189C455 /* FakeCameraService.swift */; };
+		1E6EA3F2C7CCD66C68C27A84 /* AuditPostHermesVerificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 334A0CEE0257638419AE842D /* AuditPostHermesVerificationTests.swift */; };
 		1F2C3E94A3D4C137AAE7DC14 /* Enums.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F8CF991921C4C79A7E40B2A /* Enums.swift */; };
 		2565887EA678C886EE927A79 /* SharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 840E05F63570099929A2E4F7 /* SharedModels.swift */; };
 		277C4BDC9039DB0E65BAE020 /* SessionRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FE506E9007B2D4F6B6D9859 /* SessionRepository.swift */; };
@@ -65,6 +66,7 @@
 		900121A20F645561D74C309D /* ExportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D596FD5E39C8D4CAF75AB794 /* ExportService.swift */; };
 		935DC7DA21AE14A204738C3D /* SettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C4B94EC0875BBAE9A32F2C3 /* SettingsStore.swift */; };
 		93800769A826B67EAA18DE17 /* FramesViewModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCBC3CEEA348D21C5B0B6D78 /* FramesViewModels.swift */; };
+		968C8514456A3C0F5A0AACEE /* AuditPostHermesRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60F939CFBA3DC2666AE6FEBA /* AuditPostHermesRegressionTests.swift */; };
 		9960FDB2626F9D2F3C6EE5F2 /* LibraryTabFixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B967A8CEA8EAF414DB8438D6 /* LibraryTabFixTests.swift */; };
 		999691303CF6BA465475866D /* TrashRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A1A7C4E881CF02B0C3590A5 /* TrashRepository.swift */; };
 		9D66EE4B5A767A4721328016 /* CameraService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9EB4029E7C52D2BE877A589 /* CameraService.swift */; };
@@ -146,6 +148,7 @@
 		2E605E48A34928660EB18FA0 /* OpenPhotoboothApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenPhotoboothApp.swift; sourceTree = "<group>"; };
 		2F1D592B342C0F62412EA619 /* AuditVerifiedFixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditVerifiedFixTests.swift; sourceTree = "<group>"; };
 		2F80F9F5BC4CB5E99A1000AE /* FrameImportSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameImportSheet.swift; sourceTree = "<group>"; };
+		334A0CEE0257638419AE842D /* AuditPostHermesVerificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditPostHermesVerificationTests.swift; sourceTree = "<group>"; };
 		33CE8A8CF28C2D45C2917551 /* AuditStateRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditStateRegressionTests.swift; sourceTree = "<group>"; };
 		3D153DEBA0B31AB22720C547 /* AuditPendingEditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditPendingEditTests.swift; sourceTree = "<group>"; };
 		3F8CF991921C4C79A7E40B2A /* Enums.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Enums.swift; sourceTree = "<group>"; };
@@ -160,6 +163,7 @@
 		55743BEBA14E5ED816463FCA /* TrashCleanupScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrashCleanupScheduler.swift; sourceTree = "<group>"; };
 		5AB2550241150D78CF97DC66 /* FramePackService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FramePackService.swift; sourceTree = "<group>"; };
 		600F503517415E784CAFF233 /* PackModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PackModels.swift; sourceTree = "<group>"; };
+		60F939CFBA3DC2666AE6FEBA /* AuditPostHermesRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditPostHermesRegressionTests.swift; sourceTree = "<group>"; };
 		64E5828F342D888D1389980D /* AuditCropPreviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuditCropPreviewTests.swift; sourceTree = "<group>"; };
 		67DF5498DD719900141917A1 /* ExportSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExportSheet.swift; sourceTree = "<group>"; };
 		68BF71E36102B4C6109859C1 /* CaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureView.swift; sourceTree = "<group>"; };
@@ -421,6 +425,8 @@
 				857BE71EDAB4B7DD43FBF5A4 /* AuditFlowTests.swift */,
 				E566A1902CA091BB80A6FE24 /* AuditLockTests.swift */,
 				3D153DEBA0B31AB22720C547 /* AuditPendingEditTests.swift */,
+				60F939CFBA3DC2666AE6FEBA /* AuditPostHermesRegressionTests.swift */,
+				334A0CEE0257638419AE842D /* AuditPostHermesVerificationTests.swift */,
 				EC9EFEE98C069328B826F06E /* AuditProbeTests.swift */,
 				BC878E8F1BD948FB24A38FC3 /* AuditRenderLinkTests.swift */,
 				738238B8CBEDB5ACAFED4B6E /* AuditSameFrameTests.swift */,
@@ -609,6 +615,8 @@
 				3BC9C326B26A5EA18CBAE4ED /* AuditFlowTests.swift in Sources */,
 				DC11F854A0B2C8AD0F036ACC /* AuditLockTests.swift in Sources */,
 				BF650114F57F61E579EC68B3 /* AuditPendingEditTests.swift in Sources */,
+				968C8514456A3C0F5A0AACEE /* AuditPostHermesRegressionTests.swift in Sources */,
+				1E6EA3F2C7CCD66C68C27A84 /* AuditPostHermesVerificationTests.swift in Sources */,
 				AEF074BA471E4E2FEA0DEF30 /* AuditProbeTests.swift in Sources */,
 				537A033659AC552B1BD031B0 /* AuditRenderLinkTests.swift in Sources */,
 				5606F9118D48E1D8DF074587 /* AuditSameFrameTests.swift in Sources */,
@@ -787,7 +795,7 @@
 				CODE_SIGN_ENTITLEMENTS = Resources/OpenPhotobooth.entitlements;
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_TESTABILITY = NO;
 				INFOPLIST_FILE = Resources/Info.plist;
@@ -795,7 +803,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.2.4;
+				MARKETING_VERSION = 1.2.5;
 				PRODUCT_BUNDLE_IDENTIFIER = vn.openphotobooth.app;
 				PRODUCT_MODULE_NAME = OpenPhotobooth;
 				PRODUCT_NAME = "Open Photobooth";
@@ -897,7 +905,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Resources/OpenPhotobooth.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				ENABLE_TESTABILITY = YES;
 				INFOPLIST_FILE = Resources/Info.plist;
@@ -905,7 +913,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.2.4;
+				MARKETING_VERSION = 1.2.5;
 				PRODUCT_BUNDLE_IDENTIFIER = vn.openphotobooth.app;
 				PRODUCT_MODULE_NAME = OpenPhotobooth;
 				PRODUCT_NAME = "Open Photobooth";
