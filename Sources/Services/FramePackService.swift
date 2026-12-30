@@ -269,7 +269,7 @@ public final class FramePackService: @unchecked Sendable {
                                              (packFrame.assets.foreground, packFrame.assets.foregroundImageOrientation)] {
                 guard let ref = reference else { continue }
                 let sha = ref.replacingOccurrences(of: "sha256:", with: "")
-                if let data = extracted.first(where: { $0.key.contains(sha) })?.value {
+                if let data = extracted[sha] {
                     if let orientation, orientation != 1 {
                         let image = try AssetStore.validatedFrameImage(data).image
                         var oriented = try ImageNormalizer.orientedFrameLayer(image, orientation: orientation)
@@ -307,6 +307,9 @@ public final class FramePackService: @unchecked Sendable {
         var totalUncompressed = 0
         for entry in entries {
             if entry.name == "manifest.json" { continue }
+            let declarations = manifest.files.filter { $0.path == entry.name }
+            // Unknown entries remain warnings; only manifest-verified bytes may resolve a layer.
+            guard !declarations.isEmpty else { continue }
             let d = try ZipArchive.extract(data: data, entry: entry,
                                            maxUncompressedBytes: ResourceLimits.maxAssetBytes)
             totalUncompressed += d.count
@@ -314,17 +317,17 @@ public final class FramePackService: @unchecked Sendable {
                 throw AppError.unsafeFramePack("Tổng dung lượng gói vượt 1GB")
             }
             // Kiểm tra checksum manifest
-            if let declared = manifest.files.first(where: { $0.path == entry.name }) {
-                let actual = Hashing.sha256Hex(d)
+            let actual = Hashing.sha256Hex(d)
+            for declared in declarations {
                 guard actual == declared.sha256, declared.size == d.count else {
                     throw AppError.unsafeFramePack("Checksum không khớp: \(entry.name)")
                 }
-                let image = try AssetStore.validatedFrameImage(d)
-                if orientedSHAs.contains(actual), image.mediaType != "image/jpeg" {
-                    throw AppError.unsafeFramePack("Hướng EXIF chỉ áp dụng cho lớp JPEG")
-                }
             }
-            extracted[entry.name] = d
+            let image = try AssetStore.validatedFrameImage(d)
+            if orientedSHAs.contains(actual), image.mediaType != "image/jpeg" {
+                throw AppError.unsafeFramePack("Hướng EXIF chỉ áp dụng cho lớp JPEG")
+            }
+            extracted[actual] = d
         }
         return extracted
     }
@@ -561,9 +564,7 @@ public final class FramePackService: @unchecked Sendable {
         func bytes(_ reference: String?) throws -> Data? {
             guard let reference else { return nil }
             let sha = reference.replacingOccurrences(of: "sha256:", with: "")
-            guard let data = extracted.first(where: {
-                ($0.key as NSString).lastPathComponent.split(separator: ".").first.map(String.init) == sha
-            })?.value else { throw AppError.missingFrameAssets }
+            guard let data = extracted[sha] else { throw AppError.missingFrameAssets }
             return data
         }
         let background = try bytes(packFrame.assets.background)

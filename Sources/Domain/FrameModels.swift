@@ -258,22 +258,22 @@ public enum FrameValidator {
         if let out = indices.filter({ !(1...ResourceLimits.maxCaptureIndices).contains($0) }).min() {
             issues.append(ValidationIssue(code: "F-VAL-03", slotID: slots.first { $0.captureIndex == out }?.id, message: "Chỉ số ảnh phải trong 1…\(ResourceLimits.maxCaptureIndices)"))
         }
-        if let maxIdx = indices.max(), !indices.isEmpty, indices != Set(1...maxIdx) {
+        else if let maxIdx = indices.max(), indices != Set(1...maxIdx) {
             let missing = Set(1...maxIdx).subtracting(indices).sorted().map(String.init).joined(separator: ", ")
             issues.append(ValidationIssue(code: "F-VAL-03", slotID: nil, message: "Thiếu lượt chụp: \(missing)"))
         }
 
-        for slot in slots {
+        for (offset, slot) in slots.enumerated() {
             // F-VAL-04: hữu hạn, W/H > 0
             let r = slot.rect
             if !r.isFinite || !r.isPositive {
-                issues.append(ValidationIssue(code: "F-VAL-04", slotID: slot.id, message: "Ô #\(slot.zOrder + 1) có kích thước không hợp lệ"))
+                issues.append(ValidationIssue(code: "F-VAL-04", slotID: slot.id, message: "Ô #\(offset + 1) có kích thước không hợp lệ"))
                 continue
             }
             // F-VAL-05: rotated bbox trong canvas
             if !FrameGeometry.isSlotInsideCanvas(r, rotationDegrees: slot.rotationDegrees,
                                                  canvasWidth: canvasWidth, canvasHeight: canvasHeight) {
-                issues.append(ValidationIssue(code: "F-VAL-05", slotID: slot.id, message: "Ô #\(slot.zOrder + 1) vượt ra ngoài canvas sau khi xoay"))
+                issues.append(ValidationIssue(code: "F-VAL-05", slotID: slot.id, message: "Ô #\(offset + 1) vượt ra ngoài canvas sau khi xoay"))
             }
             // corner radius phạm vi
             if !(0...0.5).contains(slot.cornerRadius) {
