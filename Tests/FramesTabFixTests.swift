@@ -83,6 +83,52 @@ final class FramesTabFixTests: XCTestCase {
         XCTAssertEqual(countAfterSecond, countAfterFirst, "Không được chạy thêm lượt nhập khi đã completed")
     }
 
+    func testFramePackToastCountsOnlyImportedFrames() async throws {
+        let frames = Array(try env.frames.listReadyFrames().prefix(2))
+        XCTAssertEqual(frames.count, 2)
+        let url = tempDir.appendingPathComponent("mixed.photoframepack")
+        try env.packService.preparePack(name: "Mixed", frameIDs: frames.map(\.id)).data.write(to: url)
+
+        let vm = FramePackImportViewModel(env: env)
+        await vm.loadAndValidate(url: url)
+        XCTAssertEqual(vm.phase, .ready)
+        XCTAssertEqual(vm.choices[frames[1].id]?.policy, .skip)
+        vm.choices[frames[0].id] = (.copy, true)
+
+        let before = try env.frames.listFrames().count
+        vm.applyImport()
+        for _ in 0..<100 {
+            if vm.phase == .completed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertEqual(vm.phase, .completed)
+        XCTAssertEqual(try env.frames.listFrames().count, before + 1)
+        XCTAssertEqual(vm.itemStatuses?[frames[1].id], .skipped)
+        XCTAssertEqual(env.toast?.text, "Đã nhập 1 khung · Bỏ qua 1")
+    }
+
+    func testFramePackToastReportsWhenEveryFrameIsSkipped() async throws {
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first)
+        let url = tempDir.appendingPathComponent("skip.photoframepack")
+        try env.packService.preparePack(name: "Skip", frameIDs: [frame.id]).data.write(to: url)
+
+        let vm = FramePackImportViewModel(env: env)
+        await vm.loadAndValidate(url: url)
+        XCTAssertEqual(vm.choices[frame.id]?.policy, .skip)
+        let before = try env.frames.listFrames().count
+        vm.applyImport()
+        for _ in 0..<100 {
+            if vm.phase == .completed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertEqual(vm.phase, .completed)
+        XCTAssertEqual(try env.frames.listFrames().count, before)
+        XCTAssertEqual(env.toast?.text, "Không nhập khung nào · Bỏ qua 1")
+        XCTAssertEqual(env.toast?.kind, .info)
+    }
+
     // MARK: - F02a: Lỗi trước khi ghi
     func testF02a_FailureBeforeWriteLeavesRepositoryUntouched() async throws {
         let invalidData = Data("NOT_A_ZIP_ARCHIVE".utf8)

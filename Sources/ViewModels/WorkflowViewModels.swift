@@ -428,11 +428,27 @@ public final class FramePackImportViewModel: ObservableObject {
                     self.results = outMap
                     self.isImporting = false
                     self.phase = .completed
-                    let okCount = statuses.values.filter(\.isSuccess).count
-                    self.partiallyWrittenCount = statuses.values.filter {
-                        if case .partiallyWritten = $0 { return true }; return false
-                    }.count
-                    self.env.showToast("Nhập gói: \(okCount)/\(statuses.count) mục thành công")
+                    var imported = 0, replaced = 0, skipped = 0, unselected = 0
+                    var failed = 0, partiallyWritten = 0
+                    for status in statuses.values {
+                        switch status {
+                        case .imported: imported += 1
+                        case .replaced: replaced += 1
+                        case .skipped: skipped += 1
+                        case .unselected: unselected += 1
+                        case .failedBeforeWrite: failed += 1
+                        case .partiallyWritten: partiallyWritten += 1
+                        }
+                    }
+                    self.partiallyWrittenCount = partiallyWritten
+                    var summary = [imported + replaced == 0 ? "Không nhập khung nào" : "Đã nhập \(imported + replaced) khung"]
+                    if replaced > 0 { summary.append("Thay thế \(replaced)") }
+                    if skipped > 0 { summary.append("Bỏ qua \(skipped)") }
+                    if unselected > 0 { summary.append("Không chọn \(unselected)") }
+                    if failed > 0 { summary.append("Lỗi \(failed)") }
+                    if partiallyWritten > 0 { summary.append("Có thể đã ghi một phần \(partiallyWritten)") }
+                    let kind: ToastMessage.Kind = failed + partiallyWritten > 0 ? .warning : (imported + replaced > 0 ? .success : .info)
+                    self.env.showToast(summary.joined(separator: " · "), kind: kind)
                 }
             } catch {
                 await MainActor.run {
