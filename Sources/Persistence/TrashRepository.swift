@@ -201,8 +201,18 @@ public final class TrashRepository: @unchecked Sendable {
     /// Caller đã thay hoặc xóa bookmark mặc định trước khi gọi.
     public func deleteBookmark(id: String) throws {
         try bookmarkLock.withLock {
+            try db.run("INSERT OR REPLACE INTO app_state(key,value,updated_at_ms) VALUES(?,'1',?)",
+                       [.text("retired_bookmark_\(id)"), .int(Time.nowMs())])
             retiredBookmarks.insert(id)
             try reapBookmark(id)
+        }
+    }
+
+    func reapRetiredBookmarks() throws {
+        try bookmarkLock.withLock {
+            let rows = try db.query("SELECT key FROM app_state WHERE key GLOB 'retired_bookmark_*'")
+            retiredBookmarks.formUnion(rows.map { String($0["key"].stringValue.dropFirst("retired_bookmark_".count)) })
+            for id in Array(retiredBookmarks) { try reapBookmark(id) }
         }
     }
 
@@ -223,10 +233,15 @@ public final class TrashRepository: @unchecked Sendable {
 
     private func reapBookmark(_ id: String) throws {
         guard retiredBookmarks.contains(id), bookmarkUsers[id] == nil else { return }
-        try db.run("""
-            DELETE FROM app_bookmarks WHERE id=? AND NOT EXISTS
-                (SELECT 1 FROM export_records WHERE destination_bookmark_id=app_bookmarks.id)
-            """, [.text(id)])
-        retiredBookmarks.remove(id)
+        let removed = try db.withTransaction { tx in
+            try tx.run("""
+                DELETE FROM app_bookmarks WHERE id=? AND NOT EXISTS
+                    (SELECT 1 FROM export_records WHERE destination_bookmark_id=app_bookmarks.id)
+                """, [.text(id)])
+            guard try tx.scalarInt("SELECT COUNT(*) FROM app_bookmarks WHERE id=?", [.text(id)]) == 0 else { return false }
+            try tx.run("DELETE FROM app_state WHERE key=?", [.text("retired_bookmark_\(id)")])
+            return true
+        }
+        if removed { retiredBookmarks.remove(id) }
     }
 }

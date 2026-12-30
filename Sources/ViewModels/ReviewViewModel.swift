@@ -225,6 +225,18 @@ public final class ReviewViewModel: ObservableObject {
         await load(sessionID: id)
     }
 
+    /// Retake with a zero countdown can return before SwiftUI recreates Review.
+    /// Refresh the committed revision even when the view keeps its identity.
+    func handleDomainEvent(_ event: DomainEvent, sessionID: String) async {
+        let changedID: String
+        switch event {
+        case .sessionChanged(let id, _), .shotCommitted(let id, _, _): changedID = id
+        default: return
+        }
+        guard changedID == sessionID, detail?.session.id == sessionID, !hasPendingEdits else { return }
+        await reload()
+    }
+
     public func cancelPreviewPipeline() {
         inFlightPreviewTask?.cancel()
         pendingPreviewRequest = nil

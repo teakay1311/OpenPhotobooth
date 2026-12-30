@@ -403,6 +403,8 @@ public final class AppEnvironment: ObservableObject {
             report.issues.append("Chưa xác minh được tham chiếu ảnh của phiên: \(error.localizedDescription)")
             report.canStartCleanup = false
         }
+        do { try trashRepo.reapRetiredBookmarks() }
+        catch { report.issues.append("Không thể dọn bookmark đã ngưng dùng: \(error.localizedDescription)") }
         do {
             let sessions = self.sessions
             let frames = self.frames

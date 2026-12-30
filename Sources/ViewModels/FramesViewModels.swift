@@ -436,6 +436,10 @@ public final class FrameEditorViewModel: ObservableObject {
     @Published private(set) var isValidating = false
     private var validationTask: Task<Void, Never>?
     private var validationGeneration = 0
+    private var previewTask: Task<Void, Never>?
+    private var previewGeneration = 0
+    @Published private var layerRequests: [String: String] = [:]
+    var isImportingLayer: Bool { !layerRequests.isEmpty }
     private var originalRevisionID: String?
     private var originalName: String = ""
     private var explicitWhiteSelected = false
@@ -513,12 +517,13 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     public var hasAnyChanges: Bool {
-        hasChanges || hasNameChange || !numericDrafts.isEmpty
+        hasChanges || hasNameChange || !numericDrafts.isEmpty || isImportingLayer
     }
 
     public init(env: AppEnvironment) { self.env = env }
     deinit {
         validationTask?.cancel()
+        previewTask?.cancel()
         try? env.assets.removeReferences(ownerType: "frame_revision", ownerID: editorStagingOwnerKey)
     }
 
@@ -628,6 +633,9 @@ public final class FrameEditorViewModel: ObservableObject {
     func discardEditor() {
         isClosed = true
         validationTask?.cancel()
+        previewTask?.cancel()
+        previewGeneration += 1
+        layerRequests.removeAll()
         validationGeneration += 1
         numericDrafts.removeAll()
         if !isSaving { try? env.assets.removeReferences(ownerType: "frame_revision", ownerID: editorStagingOwnerKey) }
@@ -857,37 +865,58 @@ public final class FrameEditorViewModel: ObservableObject {
 
     // MARK: - Import layer (§6.1)
 
-    public func importLayer(url: URL, role: AssetKind) {
-        guard !isClosed else { return }
+    public func importLayer(url: URL, role: AssetKind) async {
+        guard !isClosed, !isSaving else { return }
+        let request = IDFactory.new()
+        layerRequests[role.rawValue] = request
+        let assets = env.assets
+        let attemptOwner = "editor-import-\(request)"
         let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        defer {
+            if accessing { url.stopAccessingSecurityScopedResource() }
+            try? assets.removeReferences(ownerType: "frame_revision", ownerID: attemptOwner)
+            if layerRequests[role.rawValue] == request { layerRequests[role.rawValue] = nil }
+        }
         do {
-            let data = try Data(contentsOf: url)
-            let image = try AssetStore.validatedFrameImport(data)
-            let mediaType = image.mediaType
-            // Dùng 1 ownerKey duy nhất cho phiên editor — save() sẽ moveReferences về revision thật.
-            let ownerKey = editorStagingOwnerKey
-            let asset = try env.assets.store(data: data, mediaType: mediaType,
-                                             purpose: role.rawValue, ownerType: "frame_revision", ownerID: ownerKey)
+            let worker = Task.detached(priority: .userInitiated) {
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size <= ResourceLimits.maxAssetBytes else {
+                    throw AppError.resourceLimitExceeded("Tệp ảnh vượt giới hạn dung lượng")
+                }
+                try Task.checkCancellation()
+                let data = try Data(contentsOf: url)
+                let image = try AssetStore.validatedFrameImport(data)
+                try Task.checkCancellation()
+                let asset = try assets.store(data: data, mediaType: image.mediaType,
+                    purpose: role.rawValue, ownerType: "frame_revision", ownerID: attemptOwner)
+                return (asset, image.mediaType, image.orientation)
+            }
+            let (asset, mediaType, orientation) = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: { worker.cancel() }
+            guard !isClosed, !Task.isCancelled, layerRequests[role.rawValue] == request else { return }
+            try assets.addReference(assetID: asset.id, ownerType: "frame_revision",
+                ownerID: editorStagingOwnerKey, purpose: role.rawValue)
             if role == .frameForeground {
                 if foregroundAssetID != asset.id {
                     importedClarityEdits.removeAll()
                     importedClarityApprovals.removeAll()
                 }
                 foregroundAssetID = asset.id
-                foregroundImageOrientation = image.orientation
+                foregroundImageOrientation = orientation
                 // JPG foreground không alpha sẽ che toàn bộ → cảnh báo (§7.2)
                 if mediaType == "image/jpeg" {
                     env.showToast("Ảnh foreground không có vùng trong suốt — sẽ che toàn bộ ảnh", kind: .warning)
                 }
             } else {
                 backgroundAssetID = asset.id
-                backgroundImageOrientation = image.orientation
+                backgroundImageOrientation = orientation
             }
             hasChanges = true
             validate()
             regeneratePreview()
         } catch {
+            guard !isClosed, !Task.isCancelled, layerRequests[role.rawValue] == request else { return }
             env.showToast("Nhập lớp lỗi: \((error as? AppError)?.message ?? "")", kind: .warning)
         }
     }
@@ -939,11 +968,11 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     public var canSave: Bool {
-        !isSaving && !isValidating && (!numericDrafts.isEmpty || isDraftSaveable)
+        !isSaving && !isImportingLayer && !isValidating && (!numericDrafts.isEmpty || isDraftSaveable)
     }
 
     private var isDraftSaveable: Bool {
-        !isValidating && (hasAnyChanges || needsConfigurationSave) && validationIssues.isEmpty && !slots.isEmpty && slots.count <= 12
+        !isImportingLayer && !isValidating && (hasAnyChanges || needsConfigurationSave) && validationIssues.isEmpty && !slots.isEmpty && slots.count <= 12
     }
 
     // MARK: - Save (§6.5 revision mới, không sửa revision cũ, FRM-01)
@@ -1002,15 +1031,10 @@ public final class FrameEditorViewModel: ObservableObject {
     }
 
     public func regeneratePreview() {
-        var assetImages: [String: CGImage] = [:]
-        if let bg = backgroundAssetID, let img = try? env.assets.loadImage(assetID: bg) { assetImages[bg] = img }
-        if let fg = foregroundAssetID, let img = try? env.assets.loadImage(assetID: fg) { assetImages[fg] = img }
-        var sources: [Int: RenderSource] = [:]
-        for idx in Set(slots.map(\.captureIndex)) {
-            if let s = SampleImageFactory.shared.sample(index: idx, size: CGSize(width: 320, height: 320)) {
-                sources[idx] = RenderSource(image: s)
-            }
-        }
+        guard !isClosed else { return }
+        previewTask?.cancel()
+        previewGeneration += 1
+        let generation = previewGeneration
         let snap = FrameSnapshot(sourceFrameID: frame?.id, sourceFrameRevisionID: originalRevisionID,
                                  canvasWidth: canvasWidth, canvasHeight: canvasHeight,
                                  background: backgroundAssetID.map { SnapshotLayer(assetID: $0, placement: backgroundPlacement, imageOrientation: backgroundImageOrientation) },
@@ -1019,12 +1043,35 @@ public final class FrameEditorViewModel: ObservableObject {
                                  slots: slots.map { SnapshotSlot(from: $0) },
                                  snapshotHash: "editor-preview")
         let scale = min(1, 700.0 / Double(max(canvasWidth, canvasHeight)))
-        let model = CompositionModel(snapshot: snap, sources: sources, faces: [:],
-                                     defaults: env.settings.sessionDefaultsSnapshot(),
+        let defaults = env.settings.sessionDefaultsSnapshot()
+        let assets = env.assets
+        let options = RenderOptions(targetWidth: max(1, Int((Double(canvasWidth) * scale).rounded())),
+                                    targetHeight: max(1, Int((Double(canvasHeight) * scale).rounded())))
+        previewTask = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) { () -> CGImage? in
+                var assetImages: [String: CGImage] = [:]
+                for id in [snap.background?.assetID, snap.foreground?.assetID].compactMap({ $0 }) {
+                    guard !Task.isCancelled else { return nil }
+                    if let image = try? assets.loadImage(assetID: id) { assetImages[id] = image }
+                }
+                var sources: [Int: RenderSource] = [:]
+                for index in Set(snap.slots.map(\.captureIndex)) {
+                    guard !Task.isCancelled else { return nil }
+                    if let image = SampleImageFactory.shared.sample(index: index, size: CGSize(width: 320, height: 320)) {
+                        sources[index] = RenderSource(image: image)
+                    }
+                }
+                let model = CompositionModel(snapshot: snap, sources: sources, faces: [:],
+                                     defaults: defaults,
                                      overrides: [:], placements: [:], cropModes: [:],
                                      assetImages: assetImages,
-                                     options: RenderOptions(targetWidth: max(1, Int((Double(canvasWidth) * scale).rounded())),
-                                                            targetHeight: max(1, Int((Double(canvasHeight) * scale).rounded()))))
-        previewImage = try? CompositeRenderer.render(model: model)
+                                     options: options)
+                guard !Task.isCancelled else { return nil }
+                return try? CompositeRenderer.render(model: model)
+            }
+            let image = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard let self, !Task.isCancelled, !self.isClosed, self.previewGeneration == generation else { return }
+            self.previewImage = image
+        }
     }
 }

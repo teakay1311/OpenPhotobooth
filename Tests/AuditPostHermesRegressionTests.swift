@@ -637,7 +637,7 @@ final class AuditPostHermesRegressionTests: XCTestCase {
         var vm: FrameEditorViewModel? = FrameEditorViewModel(env: env)
         weak var weakVM = vm
         vm?.load(frameID: frame.id)
-        vm?.importLayer(url: source, role: .frameBackground)
+        await vm?.importLayer(url: source, role: .frameBackground)
         let importedID = try XCTUnwrap(vm?.backgroundAssetID)
         let asset = try XCTUnwrap(env.assets.assetInfo(assetID: importedID))
         let assetURL = try env.layout.absoluteURL(forRelativePath: asset.relativePath)

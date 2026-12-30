@@ -269,9 +269,15 @@ public final class AssetStore: @unchecked Sendable {
                 for row in orphans {
                     let id = row["id"].stringValue
                     let rel = row["relative_path"].stringValue
-                    guard rel.hasPrefix("Assets/"), let url = try? layout.absoluteURL(forRelativePath: rel) else { continue }
+                    guard rel.hasPrefix("Assets/"), let url = try? layout.absoluteURL(forRelativePath: rel) else {
+                        try tx.run("UPDATE assets SET storage_state='quarantined' WHERE id=?", [.text(id)])
+                        continue
+                    }
                     let expectedPath = layout.rootURL.resolvingSymlinksInPath().appendingPathComponent(rel).path
-                    guard url.resolvingSymlinksInPath().path == expectedPath else { continue }
+                    guard url.resolvingSymlinksInPath().path == expectedPath else {
+                        try tx.run("UPDATE assets SET storage_state='quarantined' WHERE id=?", [.text(id)])
+                        continue
+                    }
                     // Persist the pending cleanup before touching any bytes. A process exit
                     // leaves this row retryable instead of orphaning the file forever.
                     try tx.run("UPDATE assets SET storage_state='deleting' WHERE id=? AND storage_state='available'",
@@ -294,13 +300,17 @@ public final class AssetStore: @unchecked Sendable {
                         }
                         let currentURL = URL(fileURLWithPath: url.path)
                         guard currentURL.resolvingSymlinksInPath().path == expectedPath else {
+                            try tx.run("UPDATE assets SET storage_state='quarantined' WHERE id=?", [.text(id)])
                             return false
                         }
                         // Keep the SQLite writer lock through file removal. Check foreign
                         // keys before touching bytes and roll back the row on I/O failure.
                         do {
                             let values = try currentURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                            guard values.isRegularFile == true, values.isSymbolicLink != true else { return false }
+                            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                                try tx.run("UPDATE assets SET storage_state='quarantined' WHERE id=?", [.text(id)])
+                                return false
+                            }
                         } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
                             // A previous cleanup may have removed the file before exiting.
                         }

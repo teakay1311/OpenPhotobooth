@@ -736,6 +736,10 @@ public final class TrashService: @unchecked Sendable {
             do { _ = try assets.collectGarbage() }
             catch { Log.trash.error("Không thể dọn tài nguyên: \(error.localizedDescription, privacy: .private)") }
         }
+        if item.rootType == .session {
+            do { try trashRepo.reapRetiredBookmarks() }
+            catch { Log.trash.error("Không thể dọn bookmark cũ: \(error.localizedDescription, privacy: .private)") }
+        }
         publishChange(item)
         return .processed
     }

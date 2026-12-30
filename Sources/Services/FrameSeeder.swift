@@ -34,7 +34,7 @@ public enum FrameSeeder {
         let existing = try presetRepo.listPresets()
         let existingNames = Set(existing.map { $0.name.lowercased() })
         for builtin in BuiltinPreset.all where !existingNames.contains(builtin.nameVN.lowercased()) {
-            _ = try? presetRepo.createPreset(name: builtin.nameVN, parameters: builtin.parameters, isSystem: true)
+            _ = try presetRepo.createPreset(name: builtin.nameVN, parameters: builtin.parameters, isSystem: true)
         }
     }
 

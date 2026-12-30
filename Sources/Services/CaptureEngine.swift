@@ -721,6 +721,22 @@ public final class CaptureEngine: ObservableObject {
         let sessionID = session.id
         let snapshotID = snap.id
         guard sessionLockToken != nil else { return }
+        if kind == .normal {
+            do {
+                if let current = try sessions.getSession(id: sessionID),
+                   current.status == .paused || current.status == .draft || current.status == .reviewable {
+                    try sessions.setStatus(sessionID: sessionID, status: .inProgress)
+                    self.session?.status = .inProgress
+                    onSessionStatusChanged?(.inProgress)
+                }
+            } catch {
+                let failure = (error as? AppError) ?? .ioFailure(error.localizedDescription)
+                lastError = failure
+                state = .recoverableError(message: failure.message, captureIndex: index)
+                releaseSessionLock()
+                return
+            }
+        }
         lastShotContext = ShotContext(sessionID: session.id, snapshotID: snap.id,
                                       captureIndex: index, kind: kind,
                                       keepCrop: pendingRetakeKeepCrop)

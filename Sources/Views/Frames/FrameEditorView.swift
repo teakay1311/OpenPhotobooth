@@ -327,13 +327,15 @@ public struct FrameEditorView: View {
         panel.allowedContentTypes = [.png, .jpeg]
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            vm.importLayer(url: url, role: role)
+            Task { await vm.importLayer(url: url, role: role) }
         }
     }
 
     private var statusBar: some View {
         HStack {
-            if vm.isValidating {
+            if vm.isImportingLayer {
+                ProgressView("Đang nhập lớp ảnh…").controlSize(.small)
+            } else if vm.isValidating {
                 ProgressView("Đang kiểm tra ô ảnh…").controlSize(.small)
             } else if vm.validationIssues.isEmpty {
                 Label("Validator: hợp lệ", systemImage: "checkmark.seal.fill").foregroundStyle(.green)

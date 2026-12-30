@@ -67,10 +67,7 @@ public struct ReviewView: View {
         }
         .task(id: sessionID) {
             for await event in EventBus.shared.stream {
-                if case .sessionChanged(let changedID, _) = event, changedID == sessionID,
-                   !vm.hasPendingEdits {
-                    await vm.reload()
-                }
+                await vm.handleDomainEvent(event, sessionID: sessionID)
             }
         }
         .onDisappear {

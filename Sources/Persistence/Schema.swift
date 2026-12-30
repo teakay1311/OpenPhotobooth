@@ -374,15 +374,13 @@ public enum Schema {
                 }
             }
 
-            // Ghi nhận số lượng bản ghi trước migration để đối chiếu
-            let preSessions = (try? db.query("SELECT COUNT(*) c FROM sessions").first?["c"]?.intValue) ?? 0
-            let prePhotos = (try? db.query("SELECT COUNT(*) c FROM photo_revisions").first?["c"]?.intValue) ?? 0
-            let preAdjustments = (try? db.query("SELECT COUNT(*) c FROM photo_adjustments").first?["c"]?.intValue) ?? 0
-            let preSnapshots = (try? db.query("SELECT COUNT(*) c FROM frame_snapshots").first?["c"]?.intValue) ?? 0
-            let preTrash = (try? db.query("SELECT COUNT(*) c FROM trash_items").first?["c"]?.intValue) ?? 0
-
-            // 2. Thực thi migration trong transaction duy nhất
+            // Verify the same SQLite snapshot before either schema or version becomes visible.
             try db.withTransaction { tx in
+                let preSessions = try tx.scalarInt("SELECT COUNT(*) FROM sessions")
+                let prePhotos = try tx.scalarInt("SELECT COUNT(*) FROM photo_revisions")
+                let preAdjustments = try tx.scalarInt("SELECT COUNT(*) FROM photo_adjustments")
+                let preSnapshots = try tx.scalarInt("SELECT COUNT(*) FROM frame_snapshots")
+                let preTrash = try tx.scalarInt("SELECT COUNT(*) FROM trash_items")
                 try tx.run("""
                     CREATE TABLE IF NOT EXISTS trash_items_v3 (
                         id TEXT PRIMARY KEY,
@@ -411,27 +409,19 @@ public enum Schema {
 
                 try tx.run("INSERT INTO schema_migrations(version, applied_at_ms) VALUES(?, ?)",
                            [.int(3), .int(now)])
-            }
-
-            // 3. Kiểm tra tính toàn vẹn cơ sở dữ liệu và số lượng đối tượng sau migration (§2.3 item 4)
-            let integrityRows = try db.query("PRAGMA integrity_check")
-            let integrityResult = integrityRows.first?["integrity_check"]?.stringValue ?? ""
-            guard integrityResult.lowercased() == "ok" else {
-                throw AppError.databaseCorrupt("PRAGMA integrity_check thất bại sau migration v3: \(integrityResult)")
-            }
-
-            let postSessions = (try? db.query("SELECT COUNT(*) c FROM sessions").first?["c"]?.intValue) ?? 0
-            let postPhotos = (try? db.query("SELECT COUNT(*) c FROM photo_revisions").first?["c"]?.intValue) ?? 0
-            let postAdjustments = (try? db.query("SELECT COUNT(*) c FROM photo_adjustments").first?["c"]?.intValue) ?? 0
-            let postSnapshots = (try? db.query("SELECT COUNT(*) c FROM frame_snapshots").first?["c"]?.intValue) ?? 0
-            let postTrash = (try? db.query("SELECT COUNT(*) c FROM trash_items").first?["c"]?.intValue) ?? 0
-
-            guard postSessions == preSessions,
-                  postPhotos == prePhotos,
-                  postAdjustments == preAdjustments,
-                  postSnapshots == preSnapshots,
-                  postTrash == preTrash else {
-                throw AppError.databaseCorrupt("Dữ liệu không khớp sau migration v3: sessions \(preSessions)->\(postSessions), photos \(prePhotos)->\(postPhotos), trash \(preTrash)->\(postTrash)")
+                let integrity = try tx.query("PRAGMA integrity_check").map { $0["integrity_check"].stringValue }
+                guard integrity == ["ok"] else {
+                    throw AppError.databaseCorrupt("PRAGMA integrity_check thất bại sau migration v3: \(integrity)")
+                }
+                let postSessions = try tx.scalarInt("SELECT COUNT(*) FROM sessions")
+                let postPhotos = try tx.scalarInt("SELECT COUNT(*) FROM photo_revisions")
+                let postAdjustments = try tx.scalarInt("SELECT COUNT(*) FROM photo_adjustments")
+                let postSnapshots = try tx.scalarInt("SELECT COUNT(*) FROM frame_snapshots")
+                let postTrash = try tx.scalarInt("SELECT COUNT(*) FROM trash_items")
+                guard postSessions == preSessions, postPhotos == prePhotos,
+                      postAdjustments == preAdjustments, postSnapshots == preSnapshots, postTrash == preTrash else {
+                    throw AppError.databaseCorrupt("Dữ liệu không khớp sau migration v3")
+                }
             }
         }
     }
