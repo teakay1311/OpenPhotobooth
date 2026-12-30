@@ -281,6 +281,41 @@ final class AuditPostHermesVerificationTests: XCTestCase {
         XCTAssertTrue(try env.db.foreignKeyCheck().isEmpty)
     }
 
+    func testV16ClassicZIPMetadataOverflowsReturnTypedFailure() throws {
+        XCTAssertEqual(try ZipArchive.classicSize(Int(UInt32.max)), UInt32.max)
+        XCTAssertThrowsError(try ZipArchive.classicSize(Int(UInt32.max) + 1))
+        XCTAssertThrowsError(try ZipArchive.classicSize(-1))
+        XCTAssertEqual(try ZipArchive.classicCount(Int(UInt16.max)), UInt16.max)
+        XCTAssertThrowsError(try ZipArchive.classicCount(Int(UInt16.max) + 1))
+        XCTAssertThrowsError(try ZipArchive.classicCount(-1))
+        XCTAssertThrowsError(try ZipArchive.archive(entries: [.init(name: String(repeating: "x", count: 65_536), data: Data())]))
+        let limit = ResourceLimits.maxPackUncompressedBytes
+        XCTAssertEqual(try FramePackService.addingExportAssetBytes(1, to: limit - 1), limit)
+        XCTAssertThrowsError(try FramePackService.addingExportAssetBytes(1, to: limit))
+        XCTAssertThrowsError(try FramePackService.addingExportAssetBytes(1, to: Int.max))
+        XCTAssertThrowsError(try FramePackService.addingExportAssetBytes(-1, to: 0))
+    }
+
+    func testPackExportRejectsChangedAssetBeforeProducingUnimportableArchive() async throws {
+        let env = AppEnvironment(inMemory: true)
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first { $0.name == "Dải 3 ảnh" })
+        let revision = try XCTUnwrap(env.frames.getRevision(id: XCTUnwrap(frame.currentRevisionID)))
+        let id = try XCTUnwrap(revision.backgroundAssetID)
+        let info = try XCTUnwrap(env.assets.assetInfo(assetID: id))
+        let file = try env.layout.absoluteURL(forRelativePath: info.relativePath)
+        let original = try Data(contentsOf: file)
+        defer { try? original.write(to: file) }
+        let changed = try ExportService.encode(cg: CGImage.createBlank(), format: .png, quality: 95)
+        XCTAssertNotEqual(Hashing.sha256Hex(changed), info.sha256)
+        try changed.write(to: file)
+        XCTAssertThrowsError(try env.packService.preparePack(name: "Changed asset", frameIDs: [frame.id]),
+            "Export must not report success for a pack its own importer rejects")
+        try original.write(to: file)
+        let control = try env.packService.preparePack(name: "Restored asset", frameIDs: [frame.id])
+        XCTAssertEqual(try env.packService.loadPack(data: control.data).entries.count, 1)
+    }
+
     func testQA05IdentityAndLegacyChecksumMatrixIsIdempotent() async throws {
         let cases = ["valid", "legacy", "rowSHA", "intentSHA", "emptyIntentSHA", "root", "session", "index", "request", "path", "corrupt", "missing"]
         let bytes = try ExportService.encode(cg: CGImage.createBlank(), format: .png, quality: 95)

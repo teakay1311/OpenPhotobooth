@@ -26,7 +26,7 @@ final class AuditPostHermesRegressionTests: XCTestCase {
         let manifest = PackManifest(schemaVersion: 1, packFormatVersion: 1,
             packId: "audit-invalid-geometry-pack", name: "Audit fixture", createdAt: "2026-11-21T00:00:00Z",
             frames: [frame], files: [])
-        return ZipArchive.archive(entries: [.init(name: "manifest.json", data: try JSONEncoder().encode(manifest))])
+        return try ZipArchive.archive(entries: [.init(name: "manifest.json", data: try JSONEncoder().encode(manifest))])
     }
 
     private func requireRejectedBeforeWrite(zOrder: Int) throws {
@@ -92,7 +92,7 @@ final class AuditPostHermesRegressionTests: XCTestCase {
         for i in 0..<60 {
             entries.append(.init(name: "x\(i)/assets/\(fgInfo.sha256).png", data: transparentData))
         }
-        let tampered = ZipArchive.archive(entries: entries)
+        let tampered = try ZipArchive.archive(entries: entries)
         let result = try env.packService.loadPack(data: tampered)
         let id = try XCTUnwrap(result.manifest.frames.first?.frameId)
         let statuses = try env.packService.applyImportDetailed(

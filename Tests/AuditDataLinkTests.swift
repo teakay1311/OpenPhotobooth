@@ -325,7 +325,7 @@ final class AuditRepairTests: XCTestCase {
         var second = try XCTUnwrap(manifest.frames.first)
         second.name = "Other frame"
         manifest.frames.append(second)
-        let duplicate = ZipArchive.archive(entries: [.init(name: "manifest.json", data: try JSONEncoder().encode(manifest))])
+        let duplicate = try ZipArchive.archive(entries: [.init(name: "manifest.json", data: try JSONEncoder().encode(manifest))])
         let before = try counts(env)
         XCTAssertThrowsError(try env.packService.loadPack(data: duplicate))
         let ready = try env.packService.loadPack(data: valid)

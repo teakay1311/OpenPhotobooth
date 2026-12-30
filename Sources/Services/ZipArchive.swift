@@ -22,18 +22,34 @@ public enum ZipArchive {
 
     // MARK: - Writer
 
-    public static func archive(entries: [Entry]) -> Data {
+    // Shared metadata boundary used by the writer and bounded QA fixtures.
+    static func classicSize(_ byteCount: Int) throws -> UInt32 {
+        guard let value = UInt32(exactly: byteCount) else {
+            throw AppError.unsafeFramePack("Kích thước hoặc offset vượt giới hạn ZIP")
+        }
+        return value
+    }
+    static func classicCount(_ count: Int) throws -> UInt16 {
+        guard let value = UInt16(exactly: count) else {
+            throw AppError.unsafeFramePack("Số entry hoặc độ dài tên vượt giới hạn ZIP")
+        }
+        return value
+    }
+
+    public static func archive(entries: [Entry]) throws -> Data {
         var out = Data()
         var central = Data()
-        var count: UInt16 = 0
+        let count = try classicCount(entries.count)
         for entry in entries {
             let nameBytes = Data(entry.name.utf8)
+            let nameLength = try classicCount(nameBytes.count)
+            let size = try classicSize(entry.data.count)
             let crc = CRC32.checksum(entry.data)
             let compressed = Deflate.compress(entry.data)
             let useDeflate = compressed.map { $0.count < entry.data.count } ?? false
             let method: UInt16 = useDeflate ? 8 : 0
             let stored = useDeflate ? compressed! : entry.data
-            let offset = UInt32(out.count)
+            let offset = try classicSize(out.count)
             // Local file header
             out.appendLE(UInt32(0x04034b50))
             out.appendLE(UInt16(20))        // version needed
@@ -41,9 +57,9 @@ public enum ZipArchive {
             out.appendLE(method)
             out.appendLE(UInt16(0)); out.appendLE(UInt16(0)) // dos time/date
             out.appendLE(crc)
-            out.appendLE(UInt32(stored.count))
-            out.appendLE(UInt32(entry.data.count))
-            out.appendLE(UInt16(nameBytes.count))
+            out.appendLE(try classicSize(stored.count))
+            out.appendLE(size)
+            out.appendLE(nameLength)
             out.appendLE(UInt16(0))
             out.append(nameBytes)
             out.append(stored)
@@ -53,9 +69,9 @@ public enum ZipArchive {
             central.appendLE(UInt16(0)); central.appendLE(method)
             central.appendLE(UInt16(0)); central.appendLE(UInt16(0))
             central.appendLE(crc)
-            central.appendLE(UInt32(stored.count))
-            central.appendLE(UInt32(entry.data.count))
-            central.appendLE(UInt16(nameBytes.count))
+            central.appendLE(try classicSize(stored.count))
+            central.appendLE(size)
+            central.appendLE(nameLength)
             central.appendLE(UInt16(0))   // extra
             central.appendLE(UInt16(0))   // comment
             central.appendLE(UInt16(0))   // disk number
@@ -63,15 +79,14 @@ public enum ZipArchive {
             central.appendLE(UInt32(0))   // external attrs
             central.appendLE(offset)
             central.append(nameBytes)
-            count += 1
         }
-        let centralOffset = UInt32(out.count)
+        let centralOffset = try classicSize(out.count)
         out.append(central)
         // EOCD
         out.appendLE(UInt32(0x06054b50))
         out.appendLE(UInt16(0)); out.appendLE(UInt16(0))
         out.appendLE(count); out.appendLE(count)
-        out.appendLE(UInt32(central.count))
+        out.appendLE(try classicSize(central.count))
         out.appendLE(centralOffset)
         out.appendLE(UInt16(0))
         return out

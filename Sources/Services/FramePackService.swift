@@ -23,6 +23,14 @@ public final class FramePackService: @unchecked Sendable {
         public let skippedReasons: [String]
     }
 
+    static func addingExportAssetBytes(_ bytes: Int, to current: Int) throws -> Int {
+        let (total, overflow) = current.addingReportingOverflow(bytes)
+        guard bytes >= 0, current >= 0, !overflow, total <= ResourceLimits.maxPackUncompressedBytes else {
+            throw AppError.unsafeFramePack("Tổng giải nén vượt 1GB")
+        }
+        return total
+    }
+
     public func preparePack(name: String, frameIDs: [String], includeCategories: Bool = true) throws -> BuildPackResult {
         var seen = Set<String>()
         var uniqueIDs: [String] = []
@@ -35,6 +43,7 @@ public final class FramePackService: @unchecked Sendable {
 
         var packFrames: [PackFrame] = []
         var fileMap: [String: Data] = [:]  // relPath -> bytes
+        var totalAssetBytes = 0
         var files: [PackFileEntry] = []
         var skippedReasons: [String] = []
         var skippedDraftCount = 0
@@ -56,6 +65,7 @@ public final class FramePackService: @unchecked Sendable {
                 skippedReasons.append("Bỏ qua bản nháp '\(frame.name)' do chưa có ô ảnh")
                 continue
             }
+            guard packFrames.count < 300 else { throw AppError.unsafeFramePack("Quá nhiều khung trong gói") }
 
             // Khung cũ vượt 12 ô
             if slots.count > 12 {
@@ -79,26 +89,30 @@ public final class FramePackService: @unchecked Sendable {
             var fgRef: String? = nil
             if let bgID = rev.backgroundAssetID {
                 guard let info = assets.assetInfo(assetID: bgID),
-                      let data = try? assets.loadData(assetID: bgID) else {
+                      let data = try? assets.loadData(assetID: bgID),
+                      Hashing.sha256Hex(data) == info.sha256 else {
                     throw AppError.missingFrameAssets
                 }
                 let ext = (data.count >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) ? "jpg" : "png"
                 let path = "assets/\(info.sha256).\(ext)"
                 bgRef = "sha256:\(info.sha256)"
                 if fileMap[path] == nil {
+                    totalAssetBytes = try Self.addingExportAssetBytes(data.count, to: totalAssetBytes)
                     fileMap[path] = data
                     files.append(PackFileEntry(path: path, sha256: info.sha256, size: data.count))
                 }
             }
             if let fgID = rev.foregroundAssetID {
                 guard let info = assets.assetInfo(assetID: fgID),
-                      let data = try? assets.loadData(assetID: fgID) else {
+                      let data = try? assets.loadData(assetID: fgID),
+                      Hashing.sha256Hex(data) == info.sha256 else {
                     throw AppError.missingFrameAssets
                 }
                 let ext = (data.count >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) ? "jpg" : "png"
                 let path = "assets/\(info.sha256).\(ext)"
                 fgRef = "sha256:\(info.sha256)"
                 if fileMap[path] == nil {
+                    totalAssetBytes = try Self.addingExportAssetBytes(data.count, to: totalAssetBytes)
                     fileMap[path] = data
                     files.append(PackFileEntry(path: path, sha256: info.sha256, size: data.count))
                 }
@@ -137,7 +151,7 @@ public final class FramePackService: @unchecked Sendable {
         for (path, data) in fileMap.sorted(by: { $0.key < $1.key }) {
             entries.append(ZipArchive.Entry(name: path, data: data))
         }
-        let zipData = ZipArchive.archive(entries: entries)
+        let zipData = try ZipArchive.archive(entries: entries)
         // Verify archive trước khi save (§13.3)
         _ = try Self.validate(data: zipData)
         return BuildPackResult(data: zipData, packedFramesCount: packFrames.count,
