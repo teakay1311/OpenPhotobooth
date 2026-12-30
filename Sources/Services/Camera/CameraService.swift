@@ -236,28 +236,49 @@ public final class CameraService: NSObject, CameraServing, @unchecked Sendable {
         } catch {
             throw AppError.cameraConfigurationFailed(error.localizedDescription)
         }
-        stopPreviewLocked()
-        session.beginConfiguration()
-        defer {
-            session.commitConfiguration()
-            if selectedDevice?.uniqueID == device.uniqueID {
-                updatePhotoOutput(for: device)
-                if let desc = makeDescriptor(from: device) { capabilities = desc.capabilities }
+        let oldInput = currentInput
+        let hadPhotoOutput = session.outputs.contains(photoOutput)
+        do {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            if let oldInput { session.removeInput(oldInput) }
+            session.removeOutput(photoOutput)
+            guard session.canAddInput(input) else {
+                // Keep the old preview output/delegate/buffer until the new input
+                // is accepted. A rejected switch can then restore the old graph.
+                var restored = oldInput == nil
+                if let oldInput, session.canAddInput(oldInput) {
+                    session.addInput(oldInput)
+                    restored = true
+                }
+                if hadPhotoOutput {
+                    if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
+                    else { restored = false }
+                }
+                if !restored || oldInput == nil {
+                    if let oldInput, session.inputs.contains(where: { $0 === oldInput }) {
+                        session.removeInput(oldInput)
+                    }
+                    currentInput = nil
+                    selectedDevice = nil
+                    baselineFormat = nil
+                }
+                throw AppError.cameraConfigurationFailed("Không thêm được input")
             }
+            session.addInput(input)
+            if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
+            currentInput = input
+            selectedDevice = device
+            baselineFormat = device.activeFormat
+        } catch {
+            // A disconnected old device may also prevent rollback. Invalidate
+            // its preview only after commitConfiguration has ended.
+            if currentInput == nil { stopPreviewLocked() }
+            throw error
         }
-        if let oldInput = currentInput {
-            session.removeInput(oldInput)
-            currentInput = nil
-        }
-        session.removeOutput(photoOutput)
-        selectedDevice = nil
-        baselineFormat = nil
-        guard session.canAddInput(input) else { throw AppError.cameraConfigurationFailed("Không thêm được input") }
-        session.addInput(input)
-        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
-        currentInput = input
-        selectedDevice = device
-        baselineFormat = device.activeFormat
+        stopPreviewLocked()
+        updatePhotoOutput(for: device)
+        if let desc = makeDescriptor(from: device) { capabilities = desc.capabilities }
         Log.camera.info("Đã chọn camera: \(device.localizedName, privacy: .public)")
     }
 
@@ -353,8 +374,15 @@ public final class CameraService: NSObject, CameraServing, @unchecked Sendable {
     }}
 
     private func hasFreshPreviewFrame() -> Bool {
-        guard let frame = latestPreviewBuffer() else { return false }
-        return Time.nowMs() - frame.atMs < 5_000
+        freshPreviewBuffer() != nil
+    }
+
+    private func freshPreviewBuffer() -> (buffer: CVPixelBuffer, atMs: Int64)? {
+        bufferLock.withLock {
+            guard previewOutputID != nil, let frame = latestBuffer else { return nil }
+            let age = Time.nowMs() - frame.atMs
+            return (0..<5_000).contains(age) ? frame : nil
+        }
     }
 
     // MARK: - Still capture (§4.4, §4.5)
@@ -410,10 +438,7 @@ public final class CameraService: NSObject, CameraServing, @unchecked Sendable {
     }
 
     private func captureFromVideoFrame(requestID: String) {
-        bufferLock.lock()
-        let frame = latestBuffer
-        bufferLock.unlock()
-        guard let frame else {
+        guard let frame = freshPreviewBuffer() else {
             failPending(requestID, error: AppError.captureTimeout)
             return
         }
