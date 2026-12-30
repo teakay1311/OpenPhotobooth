@@ -973,6 +973,7 @@ public final class CaptureEngine: ObservableObject {
 
     private func continueAfterSavedShot(kind: ShotKind) {
         guard let session else { return }
+        lastShotContext = nil
         let currentStatus = (try? sessions.getSession(id: session.id))?.status ?? session.status
         if allShotsCommitted {
             if currentStatus != .completed {

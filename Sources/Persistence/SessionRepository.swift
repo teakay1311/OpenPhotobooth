@@ -46,7 +46,7 @@ public final class SessionRepository: @unchecked Sendable {
             intermissionSeconds: intermissionSeconds)
         let defaultsJSON = String(data: try Self.jsonEncoder.encode(defaults), encoding: .utf8) ?? "{}"
         try db.withTransaction { tx in
-            if planned != nil { try Self.storeSnapshot(snapshot, tx: tx) }
+            try Self.storeSnapshot(snapshot, tx: tx)
             try tx.run("""
                 INSERT INTO sessions(id, status, active_frame_snapshot_id, required_capture_count,
                     current_capture_index, capture_mode, camera_id, session_defaults_json, revision_no,
@@ -1135,25 +1135,25 @@ public final class SessionRepository: @unchecked Sendable {
         EventBus.shared.post(.sessionChanged(sessionID: sessionID, revision: 0))
     }
 
-    private static func storeSnapshot(_ snapshot: FrameSnapshot, tx: SQLiteDatabase.TransactionHandle) throws {
-        if (try tx.scalarInt("SELECT COUNT(*) FROM frame_snapshots WHERE id=?", [.text(snapshot.id)])) == 0 {
+    static func storeSnapshot(_ snapshot: FrameSnapshot, tx: SQLiteDatabase.TransactionHandle) throws {
+        if let row = try tx.query("SELECT snapshot_json, snapshot_hash FROM frame_snapshots WHERE id=?", [.text(snapshot.id)]).first {
+            let stored = try Self.jsonDecoder.decode(FrameSnapshot.self, from: Data(row["snapshot_json"].stringValue.utf8))
+            guard stored == snapshot, row["snapshot_hash"].stringValue == snapshot.snapshotHash else {
+                throw AppError.invalidState("Snapshot đã tồn tại với nội dung khác")
+            }
+        } else {
             let data = try Self.jsonEncoder.encode(snapshot)
             try tx.run("""
                 INSERT INTO frame_snapshots(id, source_frame_id, source_frame_revision_id, snapshot_json, snapshot_hash, created_at_ms)
                 VALUES(?,?,?,?,?,?)
                 """, [.text(snapshot.id), snapshot.sourceFrameID.map { .text($0) } ?? .null,
                       snapshot.sourceFrameRevisionID.map { .text($0) } ?? .null,
-                      .text(String(data: data, encoding: .utf8) ?? "{}"),
-                      .text(snapshot.snapshotHash),
-                      .int(snapshot.createdAtMs)])
-            if let bg = snapshot.background?.assetID {
-                try tx.run("INSERT OR IGNORE INTO asset_references(asset_id, owner_type, owner_id, purpose) VALUES(?,?,?,?)",
-                           [.text(bg), .text("frame_snapshot"), .text(snapshot.id), .text("background")])
-            }
-            if let fg = snapshot.foreground?.assetID {
-                try tx.run("INSERT OR IGNORE INTO asset_references(asset_id, owner_type, owner_id, purpose) VALUES(?,?,?,?)",
-                           [.text(fg), .text("frame_snapshot"), .text(snapshot.id), .text("foreground")])
-            }
+                      .text(String(decoding: data, as: UTF8.self)), .text(snapshot.snapshotHash), .int(snapshot.createdAtMs)])
+        }
+        for (layer, purpose) in [(snapshot.background, "background"), (snapshot.foreground, "foreground")] {
+            guard let layer else { continue }
+            try tx.run("INSERT OR IGNORE INTO asset_references(asset_id, owner_type, owner_id, purpose) VALUES(?,'frame_snapshot',?,?)",
+                       [.text(layer.assetID), .text(snapshot.id), .text(purpose)])
         }
     }
 

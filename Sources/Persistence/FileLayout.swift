@@ -4,6 +4,7 @@ import Foundation
 /// được validate không chứa "..", không absolute (§16.1).
 public final class FileLayout: @unchecked Sendable {
     public let rootURL: URL
+    private let resolvedRootURL: URL
 
     public init(rootURL: URL? = nil) throws {
         if let rootURL {
@@ -14,6 +15,7 @@ public final class FileLayout: @unchecked Sendable {
             self.rootURL = support.appendingPathComponent(bundle, isDirectory: true)
         }
         try Self.makeDirectories(root: rootURL ?? self.rootURL)
+        resolvedRootURL = self.rootURL.resolvingSymlinksInPath().standardizedFileURL
     }
 
     private static func makeDirectories(root: URL) throws {
@@ -45,7 +47,12 @@ public final class FileLayout: @unchecked Sendable {
         guard Self.isValidRelativePath(rel) else {
             throw AppError.ioFailure("Đường dẫn nội bộ không hợp lệ: \(Log.safePath(rel))")
         }
-        return rootURL.appendingPathComponent(rel)
+        let candidate = rootURL.appendingPathComponent(rel)
+        let expected = resolvedRootURL.appendingPathComponent(rel).standardizedFileURL
+        guard candidate.resolvingSymlinksInPath().standardizedFileURL.path == expected.path else {
+            throw AppError.ioFailure("Đường dẫn nội bộ đã thay đổi vị trí")
+        }
+        return candidate
     }
 
     public static func isValidRelativePath(_ rel: String) -> Bool {

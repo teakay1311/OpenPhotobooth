@@ -390,7 +390,8 @@ public final class FrameRepository: @unchecked Sendable {
     func createConfiguredFrame(name: String, categoryID: String?, draft: FrameRevision,
                                slots: [FrameSlot], stagedOwnerID: String, explicitWhite: Bool = false,
                                frameID: String = IDFactory.new(),
-                               expectedSource: (id: String, revision: String)? = nil, categoryName: String? = nil) throws -> Frame {
+                               expectedSource: (id: String, revision: String)? = nil, categoryName: String? = nil,
+                               isBuiltIn: Bool = false) throws -> Frame {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let issues = FrameValidator.validate(revision: draft, slots: slots)
         guard !name.isEmpty, issues.isEmpty else {
@@ -428,7 +429,8 @@ public final class FrameRepository: @unchecked Sendable {
                 try tx.run("INSERT INTO app_state(key,value,updated_at_ms) VALUES(?,?,?)",
                            [.text("explicit_white_\(revision.id)"), .text("1"), .int(Time.nowMs())])
             }
-            try tx.run("UPDATE frames SET validation_status='ready' WHERE id=?", [.text(frame.id)])
+            try tx.run("UPDATE frames SET validation_status='ready', is_built_in=? WHERE id=?",
+                       [.int(isBuiltIn ? 1 : 0), .text(frame.id)])
             return frame.id
         }
         guard let frame = try getFrame(id: id) else { throw AppError.notFound("Khung vừa lưu") }
@@ -683,32 +685,8 @@ public final class FrameRepository: @unchecked Sendable {
                                      explicitWhite: isExplicitWhite)
         snapshot.snapshotHash = snapshot.hashForContent()
         guard persist else { return snapshot }
-        let data = try Self.jsonEncoder.encode(snapshot)
-        do {
-            let sql = """
-                INSERT INTO frame_snapshots(id, source_frame_id, source_frame_revision_id, snapshot_json, snapshot_hash, created_at_ms)
-                VALUES(?,?,?,?,?,?)
-                """
-            let params: [SQLiteValue] = [
-                .text(snapshot.id),
-                .text(frameID),
-                .text(revID),
-                .text(String(data: data, encoding: .utf8) ?? "{}"),
-                .text(snapshot.snapshotHash),
-                .int(snapshot.createdAtMs)
-            ]
-            try db.run(sql, params)
-            if let bg = snapshot.background?.assetID {
-                try assets.addReference(assetID: bg, ownerType: "frame_snapshot", ownerID: snapshot.id, purpose: "background")
-            }
-            if let fg = snapshot.foreground?.assetID {
-                try assets.addReference(assetID: fg, ownerType: "frame_snapshot", ownerID: snapshot.id, purpose: "foreground")
-            }
-        } catch {
-            // Dọn snapshot + refs mồ côi khi addReference fail (asset thiếu bytes)
-            try? db.run("DELETE FROM asset_references WHERE owner_type='frame_snapshot' AND owner_id=?", [.text(snapshot.id)])
-            try? db.run("DELETE FROM frame_snapshots WHERE id=?", [.text(snapshot.id)])
-            throw error
+        try db.withTransaction { tx in
+            try SessionRepository.storeSnapshot(snapshot, tx: tx)
         }
         return snapshot
     }

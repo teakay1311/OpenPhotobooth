@@ -107,29 +107,19 @@ public enum FrameSeeder {
     static func createBuiltinFrame(name: String, spec: CanvasSpec,
                                    frameRepo: FrameRepository, assets: AssetStore) throws {
         let (w, h) = spec.canvas
-        let bgKey = "seed-\(name)-bg"
-        let fgKey = "seed-\(name)-fg"
+        let owner = "seed-\(IDFactory.new())"
+        defer { try? assets.removeReferences(ownerType: "frame_revision", ownerID: owner) }
         let bgData = renderBackground(width: w, height: h)
         let fgData = renderForeground(spec: spec, width: w, height: h)
         let bg = try assets.store(data: bgData, mediaType: "image/png", purpose: AssetKind.frameBackground.rawValue,
-                                  ownerType: "frame_revision", ownerID: bgKey)
+                                  ownerType: "frame_revision", ownerID: owner)
         let fg = try assets.store(data: fgData, mediaType: "image/png", purpose: AssetKind.frameForeground.rawValue,
-                                  ownerType: "frame_revision", ownerID: fgKey)
-        let frame = try frameRepo.createEmptyFrame(name: name, categoryID: nil, canvasWidth: w, canvasHeight: h)
-        let rev = FrameRevision(frameID: frame.id, revisionNo: 1, canvasWidth: w, canvasHeight: h,
-                                backgroundAssetID: bg.id, foregroundAssetID: fg.id,
-                                backgroundColorHex: "#FFFFFFFF",
-                                backgroundPlacement: .aspectFill,
-                                foregroundPlacement: .stretchToCanvas)
-        let slots = slotsFor(spec: spec)
-        guard FrameValidator.validate(revision: rev, slots: slots).isEmpty else {
-            throw AppError.frameUnconfigured
-        }
-        let revision = try frameRepo.commitRevision(frameID: frame.id, draft: rev, slots: slots)
-        try assets.moveReferences(ownerType: "frame_revision", fromOwnerID: bgKey, toOwnerID: revision.id)
-        try assets.moveReferences(ownerType: "frame_revision", fromOwnerID: fgKey, toOwnerID: revision.id)
-        try frameRepo.markBuiltIn(frameID: frame.id)
-        try frameRepo.setValidationStatus(frameID: frame.id, status: .ready)
+                                  ownerType: "frame_revision", ownerID: owner)
+        let revision = FrameRevision(frameID: "", revisionNo: 1, canvasWidth: w, canvasHeight: h,
+            backgroundAssetID: bg.id, foregroundAssetID: fg.id, backgroundColorHex: "#FFFFFFFF",
+            backgroundPlacement: .aspectFill, foregroundPlacement: .stretchToCanvas)
+        _ = try frameRepo.createConfiguredFrame(name: name, categoryID: nil, draft: revision,
+            slots: slotsFor(spec: spec), stagedOwnerID: owner, isBuiltIn: true)
     }
 
     static func slotsFor(spec: CanvasSpec) -> [FrameSlot] {

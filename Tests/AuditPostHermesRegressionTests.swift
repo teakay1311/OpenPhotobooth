@@ -394,4 +394,217 @@ final class AuditPostHermesRegressionTests: XCTestCase {
         XCTAssertEqual(retried.committedIntents, 1)
         XCTAssertEqual(try env.trashRepo.getIntent(id: intent.id)?.status, .committed)
     }
+
+    func testHF9ExistingSnapshotPinsAreRepairedForFramedSession() async throws {
+        let env = AppEnvironment(inMemory: true)
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first { $0.name == "Dải 3 ảnh" })
+        let snapshot = try env.frames.createSnapshot(frameID: frame.id)
+        try env.db.run("DELETE FROM asset_references WHERE owner_type='frame_snapshot' AND owner_id=?", [.text(snapshot.id)])
+        _ = try env.sessions.createSession(snapshot: snapshot, mode: .manual, cameraID: nil,
+            defaults: env.settings.sessionDefaultsSnapshot())
+        XCTAssertEqual(try env.db.scalarInt("SELECT COUNT(*) FROM asset_references WHERE owner_type='frame_snapshot' AND owner_id=?", [.text(snapshot.id)]), 2)
+    }
+
+    func testHF9SnapshotPinsSurviveRelaunchAndSourcePurge() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SnapshotReopen-\(UUID().uuidString)")
+        roots.append(root)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "SnapshotReopen-\(UUID().uuidString)"))
+        let env = AppEnvironment(customRoot: root, customDefaults: defaults, camera: FakeCameraService())
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first { $0.name == "Dải 3 ảnh" })
+        let snapshot = try env.frames.createSnapshot(frameID: frame.id)
+        let foreground = try XCTUnwrap(snapshot.foreground?.assetID)
+        let bytes = try env.assets.loadData(assetID: foreground)
+        _ = try env.sessions.createSession(snapshot: snapshot, mode: .manual, cameraID: nil,
+            defaults: env.settings.sessionDefaultsSnapshot())
+        try env.db.run("DELETE FROM asset_references WHERE owner_type='frame_snapshot' AND owner_id=?", [.text(snapshot.id)])
+        env.trashScheduler.stop()
+        let reopened = AppEnvironment(customRoot: root, customDefaults: defaults, camera: FakeCameraService())
+        await reopened.boot()
+        XCTAssertEqual(try reopened.db.scalarInt("SELECT COUNT(*) FROM asset_references WHERE owner_type='frame_snapshot' AND owner_id=?", [.text(snapshot.id)]), 2)
+        try reopened.trashService.trashFrame(frameID: frame.id)
+        let item = try XCTUnwrap(reopened.trashRepo.find(rootType: .frame, rootID: frame.id))
+        XCTAssertTrue(reopened.trashService.purge(item))
+        _ = try reopened.assets.collectGarbage()
+        XCTAssertEqual(try reopened.assets.loadData(assetID: foreground), bytes)
+        XCTAssertTrue(try reopened.db.foreignKeyCheck().isEmpty)
+        reopened.trashScheduler.stop()
+    }
+
+    func testV06AssetReadsAndDedupeRejectEscapingSymlink() async throws {
+        let env = AppEnvironment(inMemory: true)
+        let bytes = try png(red: 1, blue: 0)
+        let asset = try env.assets.store(data: bytes, mediaType: "image/png", purpose: "foreground",
+            ownerType: "frame_revision", ownerID: "original")
+        let path = try env.layout.absoluteURL(forRelativePath: asset.relativePath)
+        let outside = env.layout.rootURL.deletingLastPathComponent().appendingPathComponent("OutsideSentinel-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try bytes.write(to: outside)
+        try FileManager.default.removeItem(at: path)
+        try FileManager.default.createSymbolicLink(at: path, withDestinationURL: outside)
+        XCTAssertThrowsError(try env.assets.loadData(assetID: asset.id))
+        XCTAssertThrowsError(try env.assets.store(data: bytes, mediaType: "image/png", purpose: "foreground",
+            ownerType: "frame_revision", ownerID: "new-owner"))
+        XCTAssertEqual(try env.db.scalarInt("SELECT COUNT(*) FROM asset_references WHERE owner_id='new-owner'"), 0)
+        XCTAssertEqual(try Data(contentsOf: outside), bytes)
+    }
+
+    func testV07DedupeRestoresQuarantineOnlyWithVerifiedBytes() throws {
+        let f = try fixture()
+        let assets = AssetStore(db: f.db, layout: f.layout)
+        let bytes = try png(red: 1, blue: 0)
+        let asset = try assets.store(data: bytes, mediaType: "image/png", purpose: "foreground",
+            ownerType: "frame_revision", ownerID: "first")
+        try f.db.run("UPDATE assets SET storage_state='quarantined' WHERE id=?", [.text(asset.id)])
+        let restored = try assets.store(data: bytes, mediaType: "image/png", purpose: "foreground",
+            ownerType: "frame_revision", ownerID: "retry")
+        XCTAssertEqual(restored.id, asset.id)
+        XCTAssertEqual(try assets.loadData(assetID: restored.id), bytes)
+        let file = try f.layout.absoluteURL(forRelativePath: asset.relativePath)
+        try png(red: 0, blue: 1).write(to: file)
+        try f.db.run("UPDATE assets SET storage_state='quarantined' WHERE id=?", [.text(asset.id)])
+        XCTAssertThrowsError(try assets.store(data: bytes, mediaType: "image/png", purpose: "foreground",
+            ownerType: "frame_revision", ownerID: "bad-retry"))
+        XCTAssertEqual(try f.db.scalarInt("SELECT COUNT(*) FROM asset_references WHERE owner_id='bad-retry'"), 0)
+    }
+
+    func testV09NewAssetWriteRollsBackFileOnDatabaseFailure() throws {
+        let f = try fixture()
+        let assets = AssetStore(db: f.db, layout: f.layout)
+        try f.db.run("CREATE TRIGGER qa_asset_fail BEFORE INSERT ON assets BEGIN SELECT RAISE(ABORT, 'QA asset insert failure'); END")
+        XCTAssertThrowsError(try assets.store(data: png(red: 1, blue: 0), mediaType: "image/png",
+            purpose: "foreground", ownerType: "frame_revision", ownerID: "failed"))
+        let files = FileManager.default.enumerator(at: f.layout.rootURL.appendingPathComponent("Assets"),
+            includingPropertiesForKeys: [.isRegularFileKey])?.allObjects as? [URL] ?? []
+        XCTAssertTrue(files.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }.isEmpty)
+        XCTAssertEqual(try f.db.scalarInt("SELECT COUNT(*) FROM assets"), 0)
+    }
+    private func jpegBytes() throws -> Data {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = CGContext(data: nil, width: 200, height: 200, bitsPerComponent: 8,
+                            bytesPerRow: 0, space: cs,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+        return try ExportService.encode(cg: ctx.makeImage()!, format: .jpeg, quality: 90)
+    }
+
+    func testHF1PasteStopsOnFailedDraftFlush() async throws {
+        let env = AppEnvironment(inMemory: true)
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first { $0.name == "Dải 3 ảnh" })
+        let snap = try env.frames.createSnapshot(frameID: frame.id)
+        let rec = try env.sessions.createSession(snapshot: snap, mode: .automatic, cameraID: nil,
+                                                 defaults: env.settings.sessionDefaultsSnapshot())
+        let jpeg = try jpegBytes()
+        for idx in snap.requiredIndices.sorted() {
+            _ = try await env.safetySave.savePhoto(sessionID: rec.id, captureIndex: idx,
+                                                    payloadData: jpeg, requestID: "req-\(idx)",
+                                                    width: 200, height: 200, orientation: 1,
+                                                    codec: "jpeg", colorProfile: nil)
+        }
+        try env.sessions.setStatus(sessionID: rec.id, status: .reviewable)
+
+        let vm = ReviewViewModel(env: env)
+        await vm.load(sessionID: rec.id)
+        vm.selectPhoto(index: 1)
+        vm.setColorValue("exposure", 40) // 0.4
+        let flushed = await vm.flushPendingEdits()
+        XCTAssertTrue(flushed)
+        vm.copyColorAdjustments()
+
+        // Create a pending draft on photo 2 that cannot be saved yet.
+        vm.selectPhoto(index: 2)
+        vm.setColorValue("exposure", 80) // 0.8
+        try env.db.run("""
+            CREATE TRIGGER qa_paste_block_draft BEFORE INSERT ON photo_adjustments
+            WHEN NEW.overrides_json LIKE '%0.8%'
+            BEGIN SELECT RAISE(ABORT, 'QA draft failure'); END
+            """)
+        let beforePaste = try env.sessions.getDetail(sessionID: rec.id)?.overrides[2]
+        await vm.pasteColorAdjustments()
+        XCTAssertEqual(try env.sessions.getDetail(sessionID: rec.id)?.overrides[2], beforePaste,
+                       "Paste must stop when pending draft cannot flush")
+        try env.db.run("DROP TRIGGER qa_paste_block_draft")
+
+        // A later flush (e.g. before export) must not overwrite what paste saved.
+        _ = await vm.flushPendingEdits()
+        XCTAssertEqual(try env.sessions.getDetail(sessionID: rec.id)?.overrides[2]?.color?.exposure ?? -1, 0.8, accuracy: 0.001)
+        await vm.pasteColorAdjustments()
+        _ = await vm.flushPendingEdits()
+        let detail = try XCTUnwrap(try env.sessions.getDetail(sessionID: rec.id))
+        let got = detail.overrides[2]?.color?.exposure ?? -1
+        print("PASTE_AUDIT finalExposure=\(got)")
+        XCTAssertEqual(got, 0.4, accuracy: 0.001,
+                       "Pasted exposure must remain; failed pending draft must not overwrite it")
+    }
+    func testHF3RetakeThenContinueRemainsCancellable() async throws {
+        let env = AppEnvironment(inMemory: true, camera: FakeCameraService())
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first { $0.name == "Dải 3 ảnh" })
+        let snap = try env.frames.createSnapshot(frameID: frame.id)
+        let rec = try env.sessions.createSession(snapshot: snap, mode: .automatic, cameraID: "fake-built-in",
+                                                 defaults: env.settings.sessionDefaultsSnapshot())
+        let jpeg = try jpegBytes()
+        for idx in [1, 2] { // slot 3 intentionally missing so the session can be resumed
+            _ = try await env.safetySave.savePhoto(sessionID: rec.id, captureIndex: idx,
+                                                    payloadData: jpeg, requestID: "r\(idx)",
+                                                    width: 200, height: 200, orientation: 1,
+                                                    codec: "jpeg", colorProfile: nil)
+        }
+        try env.sessions.setStatus(sessionID: rec.id, status: .reviewable)
+        let before = try XCTUnwrap(try env.sessions.getDetail(sessionID: rec.id))
+        let engine = env.engine
+        XCTAssertTrue(engine.adoptSession(record: before.session, snapshot: snap,
+                                          committed: before.currentRevisions(), forReview: true))
+        try engine.beginRetake(index: 1)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while engine.state != .reviewing && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.state, .reviewing)
+
+        let after = try XCTUnwrap(try env.sessions.getDetail(sessionID: rec.id))
+        XCTAssertTrue(engine.adoptSession(record: after.session, snapshot: snap,
+                                          committed: after.currentRevisions(), forReview: false))
+        XCTAssertEqual(engine.state, .ready)
+        XCTAssertFalse(engine.allShotsCommitted)
+        XCTAssertTrue(engine.canCancelSession, "Resumed incomplete session must remain cancellable after a completed retake")
+    }
+    func testHF4SeedFailureRetryIsAtomicAndPreservesUserFrames() async throws {
+        let env = AppEnvironment(inMemory: true)
+        try env.db.run("""
+            CREATE TRIGGER qa_seed_fail BEFORE INSERT ON frame_revisions
+            WHEN (SELECT COUNT(*) FROM frame_revisions) >= 1
+            BEGIN SELECT RAISE(ABORT, 'QA seed failure'); END
+            """)
+        _ = try? FrameSeeder.seedIfNeeded(db: env.db, frameRepo: env.frames,
+                                          presetRepo: env.presets, assets: env.assets)
+        try env.db.run("DROP TRIGGER qa_seed_fail")
+        try FrameSeeder.seedIfNeeded(db: env.db, frameRepo: env.frames,
+                                     presetRepo: env.presets, assets: env.assets)
+        let ready = try env.frames.listReadyFrames()
+        print("SEED_AUDIT readyCount=\(ready.count) allFrames=\(try env.frames.listFrames().map { "\($0.name):\($0.validationStatus.rawValue)" })")
+        XCTAssertEqual(ready.count, 9, "Retry must finish configuring every built-in frame")
+    }
+
+    func testHF9CorruptSnapshotBlocksDestructiveCleanup() async throws {
+        let env = AppEnvironment(inMemory: true)
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first { $0.name == "Dải 3 ảnh" })
+        let snapshot = try env.frames.createSnapshot(frameID: frame.id)
+        let foreground = try XCTUnwrap(snapshot.foreground?.assetID)
+        let bytes = try env.assets.loadData(assetID: foreground)
+        _ = try env.sessions.createSession(snapshot: snapshot, mode: .manual, cameraID: nil,
+            defaults: env.settings.sessionDefaultsSnapshot())
+        try env.db.run("DELETE FROM asset_references WHERE owner_type='frame_snapshot' AND owner_id=?", [.text(snapshot.id)])
+        try env.db.run("UPDATE frame_snapshots SET snapshot_json='{}' WHERE id=?", [.text(snapshot.id)])
+        try env.trashService.trashFrame(frameID: frame.id)
+        let item = try XCTUnwrap(env.trashRepo.find(rootType: .frame, rootID: frame.id))
+        XCTAssertFalse(env.trashService.purge(item))
+        XCTAssertNotNil(try env.frames.getFrame(id: frame.id))
+        XCTAssertThrowsError(try env.assets.collectGarbage())
+        XCTAssertEqual(try env.assets.loadData(assetID: foreground), bytes)
+    }
 }

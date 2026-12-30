@@ -646,7 +646,7 @@ public final class ReviewViewModel: ObservableObject {
         let targetRevID = rev.id
 
         if !pendingOverrides.isEmpty || !pendingPlacements.isEmpty {
-            _ = await flushPendingEdits()
+            guard await flushPendingEdits() else { return }
         }
 
         guard let freshDetail = try? env.sessions.getDetail(sessionID: sessionID),

@@ -667,6 +667,9 @@ public final class TrashService: @unchecked Sendable {
         if let expiryCutoffMs, fresh.status != .trashed || fresh.expiresAtMs > expiryCutoffMs {
             return .skipped(reason: "Mục chưa đủ điều kiện tự động dọn")
         }
+        if fresh.rootType == .frame || fresh.rootType == .session {
+            try assets.reconcileSnapshotReferences()
+        }
         let paths = try purgePaths(fresh, allowMissing: fresh.status == .purgeFailed)
         var photoPath: String?
         if fresh.rootType == .photo {

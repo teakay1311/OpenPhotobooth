@@ -398,6 +398,11 @@ public final class AppEnvironment: ObservableObject {
         let recovery = RecoveryService(db: db, layout: layout, sessions: sessions,
                                        trashRepo: trashRepo, trashService: trashService)
         var report = await recovery.runOnLaunch()
+        do { try assets.reconcileSnapshotReferences() }
+        catch {
+            report.issues.append("Chưa xác minh được tham chiếu ảnh của phiên: \(error.localizedDescription)")
+            report.canStartCleanup = false
+        }
         do {
             let sessions = self.sessions
             let frames = self.frames

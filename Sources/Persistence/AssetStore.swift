@@ -49,7 +49,7 @@ public final class AssetStore: @unchecked Sendable {
                 let id = row["id"].stringValue
                 let rel = row["relative_path"].stringValue
                 let absURL = try self.layout.absoluteURL(forRelativePath: rel)
-                if row["storage_state"].stringValue == "deleting" {
+                if ["deleting", "quarantined"].contains(row["storage_state"].stringValue) {
                     let expected = layout.rootURL.resolvingSymlinksInPath().appendingPathComponent(rel)
                     guard rel.hasPrefix("Assets/"), absURL.resolvingSymlinksInPath().path == expected.path,
                           let values = try? absURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
@@ -81,20 +81,27 @@ public final class AssetStore: @unchecked Sendable {
             let rel = "Assets/\(String(sha.prefix(2)))/\(sha).\(ext)"
             let dest = try self.layout.absoluteURL(forRelativePath: rel)
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: dest, options: .atomic)
-            let id = IDFactory.new()
-            try tx.run("""
-                INSERT INTO assets(id, sha256, relative_path, media_type, byte_size, width, height, created_at_ms, storage_state)
-                VALUES(?,?,?,?,?,?,?,?, 'available')
-                """, [.text(id), .text(sha), .text(rel), .text(mediaType), .int(Int64(data.count)),
-                      width.map { .int(Int64($0)) } ?? .null,
-                      height.map { .int(Int64($0)) } ?? .null,
-                      .int(Time.nowMs())])
-            try tx.run("""
-                INSERT INTO asset_references(asset_id, owner_type, owner_id, purpose)
-                VALUES(?, ?, ?, ?)
-                """, [.text(id), .text(ownerType), .text(ownerID), .text(purpose)])
-            return StoredAsset(id: id, sha256: sha, relativePath: rel, width: width, height: height)
+            let fileExisted = FileManager.default.fileExists(atPath: dest.path)
+            do {
+                try data.write(to: dest, options: .atomic)
+                let id = IDFactory.new()
+                try tx.run("""
+                    INSERT INTO assets(id, sha256, relative_path, media_type, byte_size, width, height, created_at_ms, storage_state)
+                    VALUES(?,?,?,?,?,?,?,?, 'available')
+                    """, [.text(id), .text(sha), .text(rel), .text(mediaType), .int(Int64(data.count)),
+                          width.map { .int(Int64($0)) } ?? .null,
+                          height.map { .int(Int64($0)) } ?? .null,
+                          .int(Time.nowMs())])
+                try tx.run("""
+                    INSERT INTO asset_references(asset_id, owner_type, owner_id, purpose)
+                    VALUES(?, ?, ?, ?)
+                    """, [.text(id), .text(ownerType), .text(ownerID), .text(purpose)])
+                return StoredAsset(id: id, sha256: sha, relativePath: rel, width: width, height: height)
+            } catch {
+                // Still under the SQLite writer lock: no concurrent store can adopt this file.
+                if !fileExisted { try? FileManager.default.removeItem(at: dest) }
+                throw error
+            }
         }
     }
 
@@ -190,10 +197,55 @@ public final class AssetStore: @unchecked Sendable {
                            width: r["width"].intValue, height: r["height"].intValue)
     }
 
+    /// Repair legacy crash gaps before startup cleanup, even when a session is never reopened.
+    func reconcileSnapshotReferences() throws {
+        try db.withTransaction { tx in
+            let rows = try tx.query("""
+                SELECT fs.* FROM frame_snapshots fs
+                WHERE EXISTS (SELECT 1 FROM sessions s WHERE s.active_frame_snapshot_id=fs.id)
+                   OR EXISTS (SELECT 1 FROM slot_placements p WHERE p.frame_snapshot_id=fs.id)
+                """)
+            for row in rows {
+                let snapshot = try JSONDecoder().decode(FrameSnapshot.self,
+                    from: Data(row["snapshot_json"].stringValue.utf8))
+                guard snapshot.id == row["id"].stringValue,
+                      snapshot.snapshotHash == row["snapshot_hash"].stringValue,
+                      snapshot.snapshotHash == snapshot.hashForContent() else {
+                    throw AppError.invalidState("Chưa xác minh được snapshot \(row["id"].stringValue.prefix(8))")
+                }
+                for (layer, purpose) in [(snapshot.background, "background"), (snapshot.foreground, "foreground")] {
+                    guard let layer else { continue }
+                    if try tx.scalarInt("""
+                        SELECT COUNT(*) FROM asset_references
+                        WHERE asset_id=? AND owner_type='frame_snapshot' AND owner_id=? AND purpose=?
+                        """, [.text(layer.assetID), .text(snapshot.id), .text(purpose)]) > 0 { continue }
+                    guard let asset = try tx.query("SELECT sha256, relative_path, storage_state FROM assets WHERE id=?",
+                        [.text(layer.assetID)]).first, asset["storage_state"].stringValue != "quarantined" else {
+                        throw AppError.missingFrameAssets
+                    }
+                    let url = try layout.absoluteURL(forRelativePath: asset["relative_path"].stringValue)
+                    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    guard values.isRegularFile == true, values.isSymbolicLink != true,
+                          let size = values.fileSize, size <= ResourceLimits.maxAssetBytes else {
+                        throw AppError.missingFrameAssets
+                    }
+                    let data = try Data(contentsOf: url)
+                    guard Hashing.sha256Hex(data) == asset["sha256"].stringValue else {
+                        throw AppError.missingFrameAssets
+                    }
+                    _ = try Self.validatedFrameImage(data)
+                    try tx.run("INSERT OR IGNORE INTO asset_references(asset_id,owner_type,owner_id,purpose) VALUES(?,'frame_snapshot',?,?)",
+                        [.text(layer.assetID), .text(snapshot.id), .text(purpose)])
+                }
+            }
+        }
+    }
+
     /// GC (§12.2, §16.3): xóa bytes asset không còn references từ active/trashed/journal.
     /// Chỉ gọi sau purge; trả về số asset dọn được.
     public func collectGarbage() throws -> Int {
         try queue.sync {
+            try reconcileSnapshotReferences()
             let unreferenced = """
                 NOT EXISTS (SELECT 1 FROM asset_references r WHERE r.asset_id = a.id)
                 AND NOT EXISTS (SELECT 1 FROM frame_revisions f WHERE f.background_asset_id = a.id
