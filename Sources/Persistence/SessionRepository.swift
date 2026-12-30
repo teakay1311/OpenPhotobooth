@@ -512,8 +512,17 @@ public final class SessionRepository: @unchecked Sendable {
     }
 
     /// Sau crash: mọi session `in_progress` chuyển thành `paused` (§5.1 — transient không resume nguyên trạng).
-    public func convertTransientToPaused() throws {
-        try db.run("UPDATE sessions SET status='paused', updated_at_ms=? WHERE status='in_progress' AND NOT \(Self.hasRootTrashItem)", [.int(Time.nowMs())])
+    public func convertTransientToPaused(excluding sessionsToSkip: Set<String> = []) throws {
+        let rows = try db.query("SELECT id FROM sessions WHERE status='in_progress' AND NOT \(Self.hasRootTrashItem)")
+        for row in rows {
+            let id = row["id"].stringValue
+            guard !sessionsToSkip.contains(id),
+                  let token = try? OperationCoordinator.shared.acquire(key: "session:\(id)",
+                    reason: "Recovery: tạm dừng phiên sau gián đoạn") else { continue }
+            defer { token.release() }
+            try db.run("UPDATE sessions SET status='paused', updated_at_ms=? WHERE id=? AND status='in_progress' AND NOT \(Self.hasRootTrashItem)",
+                [.int(Time.nowMs()), .text(id)])
+        }
     }
 
     public func touch(sessionID: String) throws {

@@ -577,7 +577,7 @@ public final class TrashService: @unchecked Sendable {
         let activeCatNames = try tx.query("SELECT name FROM categories WHERE lifecycle='active' AND id<>?", [.text(item.rootID)]).map { $0["name"].stringValue }
         let finalName: String
         if activeCatNames.contains(where: { $0.caseInsensitiveCompare(currentName) == .orderedSame }) {
-            finalName = FrameRepository.uniqueName(base: currentName, existing: activeCatNames)
+            finalName = FrameRepository.uniqueName(base: currentName, existing: activeCatNames, maxLength: 80)
         } else {
             finalName = currentName
         }

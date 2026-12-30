@@ -110,4 +110,288 @@ final class AuditPostHermesRegressionTests: XCTestCase {
                        "Imported foreground must use the checksum-verified manifest asset")
         XCTAssertEqual(try env.assets.loadData(assetID: storedFG.id), fgData)
     }
+    private var roots: [URL] = []
+
+    private struct Fixture {
+        let db: SQLiteDatabase
+        let layout: FileLayout
+        let frames: FrameRepository
+        let sessions: SessionRepository
+        let trashRepo: TrashRepository
+        let trash: TrashService
+    }
+
+    private func fixture() throws -> Fixture {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PersistenceAuditProbe-\(UUID().uuidString)", isDirectory: true)
+        roots.append(root)
+        let layout = try FileLayout(rootURL: root)
+        let db = try SQLiteDatabase(path: ":memory:")
+        try Schema.migrate(db)
+        let assets = AssetStore(db: db, layout: layout)
+        let frames = FrameRepository(db: db, assets: assets, layout: layout)
+        let sessions = SessionRepository(db: db, layout: layout)
+        let trashRepo = TrashRepository(db: db)
+        let trash = TrashService(db: db, layout: layout, trashRepo: trashRepo, assets: assets)
+        return Fixture(db: db, layout: layout, frames: frames, sessions: sessions, trashRepo: trashRepo, trash: trash)
+    }
+
+    override func tearDown() async throws {
+        for root in roots { try FileManager.default.removeItem(at: root) }
+        roots.removeAll()
+    }
+
+    private func emit(_ record: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+        print("PERSISTENCE_AUDIT_PROBE " + String(decoding: data, as: UTF8.self))
+    }
+
+    func testQA04CategoryRestoreBoundsAndLinks() throws {
+        for repetition in 1...2 {
+            for length in [76, 77, 80] {
+                let f = try fixture()
+                let name = String(repeating: "A", count: length)
+                let original = try f.frames.createCategory(name: name)
+                try f.trash.trashCategory(categoryID: original.id)
+                let conflict = try f.frames.createCategory(name: name)
+                let item = try XCTUnwrap(f.trashRepo.find(rootType: .category, rootID: original.id))
+                var actualError: String?
+                do { try f.trash.restore(item) }
+                catch { actualError = error.localizedDescription }
+
+                let originalRow = try XCTUnwrap(f.db.query("SELECT name,lifecycle FROM categories WHERE id=?", [.text(original.id)]).first)
+                let conflictRow = try XCTUnwrap(f.db.query("SELECT name,lifecycle FROM categories WHERE id=?", [.text(conflict.id)]).first)
+                let remainingItem = try f.trashRepo.getItem(id: item.id)
+                let violations = try f.db.foreignKeyCheck()
+                try emit([
+                    "probe": "category_restore_name_boundary", "repetition": repetition,
+                    "inputLength": length, "suffixNameLength": (name + " (1)").count,
+                    "actualError": actualError as Any? ?? NSNull(),
+                    "originalName": originalRow["name"].stringValue,
+                    "originalLifecycle": originalRow["lifecycle"].stringValue,
+                    "conflictLifecycle": conflictRow["lifecycle"].stringValue,
+                    "trashStatus": remainingItem?.status.rawValue ?? "absent",
+                    "foreignKeyViolations": violations
+                ])
+                XCTAssertNil(actualError)
+                XCTAssertEqual(originalRow["name"].stringValue, String(name.prefix(76)) + " (1)")
+                XCTAssertEqual(originalRow["lifecycle"].stringValue, "active")
+                XCTAssertNil(remainingItem)
+                XCTAssertEqual(conflictRow["name"].stringValue, name)
+                XCTAssertEqual(conflictRow["lifecycle"].stringValue, "active")
+                XCTAssertEqual(try f.db.scalarInt("SELECT COUNT(*) FROM categories"), 2)
+                XCTAssertTrue(violations.isEmpty)
+                XCTAssertNil(try f.db.integrityCheck())
+            }
+        }
+    }
+
+    private func png(red: CGFloat, blue: CGFloat) throws -> Data {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 48,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(red: red, green: 0, blue: blue, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 32, height: 48))
+        return try ExportService.encode(cg: XCTUnwrap(context.makeImage()), format: .png, quality: 95)
+    }
+
+    /// Models a live save suspended between staging and promotion, not a process crash.
+    /// Outcome fields are observations only; this probe does not assert quarantine/failure.
+    func testQA02BootAndRecoveryPreserveActiveSave() async throws {
+        for repetition in 1...2 {
+            let f = try fixture()
+            let frame = try f.frames.createEmptyFrame(name: "Live save probe", categoryID: nil,
+                                                      canvasWidth: 256, canvasHeight: 384)
+            let draft = FrameRevision(frameID: frame.id, revisionNo: 1, canvasWidth: 256, canvasHeight: 384)
+            _ = try f.frames.commitRevision(frameID: frame.id, draft: draft,
+                slots: [FrameSlot(captureIndex: 1, x: 0.1, y: 0.1, width: 0.8, height: 0.8)])
+            let snapshot = try f.frames.createSnapshot(frameID: frame.id)
+            let defaults = SessionDefaultsSnapshot(presetID: nil, presetName: nil,
+                presetResolvedParameters: .neutral, presetIntensity: 0,
+                color: .neutral, skinSmooth: 0, outputMirror: false)
+            let session = try f.sessions.createSession(snapshot: snapshot, mode: .manual,
+                cameraID: nil, defaults: defaults)
+            try f.layout.ensureSessionDirs(session.id)
+            let coordinator = OperationCoordinator.shared
+            let liveSaveToken = try coordinator.acquire(key: "session:\(session.id)", reason: "QA live SafetySave between stage and promotion")
+            defer { liveSaveToken.release() }
+            let bytes = try png(red: 1, blue: 0)
+            let path = "Sessions/\(session.id)/Originals/live-save.png"
+            let payload = SafetySaveService.SavePhotoIntentPayload(sessionID: session.id,
+                captureIndex: 1, requestID: IDFactory.new(), intendedRelativePath: path,
+                tempRelativePath: path + ".partial", sha256: Hashing.sha256Hex(bytes))
+            let intent = try f.trashRepo.createIntent(opType: "savePhoto", rootID: session.id,
+                payloadJSON: String(decoding: JSONEncoder().encode(payload), as: UTF8.self))
+            let partial = try f.layout.absoluteURL(forRelativePath: payload.tempRelativePath)
+            try bytes.write(to: partial)
+            try f.trashRepo.updateIntent(id: intent.id, status: .filesStaged)
+
+            let beforeIntent = try XCTUnwrap(f.trashRepo.getIntent(id: intent.id))
+            let beforeQuarantine = try FileManager.default.contentsOfDirectory(atPath: f.layout.quarantineDir.path)
+            let beforeBusy = coordinator.isSessionBusy(session.id).busy
+            XCTAssertTrue(beforeBusy)
+            XCTAssertEqual(beforeIntent.status, .filesStaged)
+            XCTAssertEqual(Hashing.sha256Hex(fileURL: partial), payload.sha256)
+            XCTAssertNotNil(CGImage.createFrom(data: try Data(contentsOf: partial)))
+            XCTAssertEqual(try f.db.scalarInt("SELECT COUNT(*) FROM photo_revisions"), 0)
+
+            let recovery = RecoveryService(db: f.db, layout: f.layout, sessions: f.sessions,
+                trashRepo: f.trashRepo, trashService: f.trash)
+            let report = await recovery.runOnLaunch()
+            let afterIntent = try XCTUnwrap(f.trashRepo.getIntent(id: intent.id))
+            let afterQuarantine = try FileManager.default.contentsOfDirectory(at: f.layout.quarantineDir,
+                includingPropertiesForKeys: nil)
+            let newQuarantine = afterQuarantine.filter { !beforeQuarantine.contains($0.lastPathComponent) }
+            let afterBusy = coordinator.isSessionBusy(session.id).busy
+            let partialExistsAfter = FileManager.default.fileExists(atPath: partial.path)
+            let observedHashes = newQuarantine.map { Hashing.sha256Hex(fileURL: $0) ?? "unreadable" }
+            try emit([
+                "probe": "launch_recovery_during_live_staged_save", "repetition": repetition,
+                "model": "live save suspended after files_staged while session token remains held; not crash recovery",
+                "beforeLockBusy": beforeBusy, "afterLockBusy": afterBusy,
+                "beforeIntentStatus": beforeIntent.status.rawValue,
+                "afterIntentStatus": afterIntent.status.rawValue,
+                "beforePartialExists": true, "afterPartialExists": partialExistsAfter,
+                "beforePartialSHA": payload.sha256,
+                "newQuarantineFiles": newQuarantine.map(\.lastPathComponent),
+                "newQuarantineSHA": observedHashes,
+                "reportCommittedIntents": report.committedIntents,
+                "reportQuarantinedFiles": report.quarantinedFiles,
+                "reportOrphanedFiles": report.orphanedFiles,
+                "reportIssues": report.issues,
+                "reportHasProblems": report.hasProblems,
+                "sessionStatusAfter": try f.sessions.getSession(id: session.id)?.status.rawValue ?? "absent",
+                "photoRevisionCountAfter": try f.db.scalarInt("SELECT COUNT(*) FROM photo_revisions"),
+                "foreignKeyViolations": try f.db.foreignKeyCheck()
+            ])
+            XCTAssertTrue(partialExistsAfter)
+            XCTAssertEqual(afterIntent.status, .filesStaged)
+            XCTAssertEqual(try f.sessions.getSession(id: session.id)?.status, .inProgress)
+            XCTAssertEqual(report.quarantinedFiles, 0)
+            XCTAssertEqual(report.orphanedFiles, 0)
+            XCTAssertTrue(afterBusy, "The simulated live save still owns its session token")
+            XCTAssertTrue(try f.db.foreignKeyCheck().isEmpty)
+            XCTAssertNil(try f.db.integrityCheck())
+        }
+    }
+
+    func testQA05RecoveryVerifiesIdentityAndBytes() async throws {
+        for repetition in 1...2 {
+            for replaceBytes in [false, true] {
+                let f = try fixture()
+                let frame = try f.frames.createEmptyFrame(name: "Framed probe", categoryID: nil,
+                                                          canvasWidth: 256, canvasHeight: 384)
+                let draft = FrameRevision(frameID: frame.id, revisionNo: 1, canvasWidth: 256, canvasHeight: 384)
+                _ = try f.frames.commitRevision(frameID: frame.id, draft: draft,
+                    slots: [FrameSlot(captureIndex: 1, x: 0.1, y: 0.1, width: 0.8, height: 0.8)])
+                try f.frames.setValidationStatus(frameID: frame.id, status: .ready)
+                let snapshot = try f.frames.createSnapshot(frameID: frame.id)
+                let defaults = SessionDefaultsSnapshot(presetID: nil, presetName: nil,
+                    presetResolvedParameters: .neutral, presetIntensity: 0,
+                    color: .neutral, skinSmooth: 0, outputMirror: false)
+                let session = try f.sessions.createSession(snapshot: snapshot, mode: .manual,
+                    cameraID: nil, defaults: defaults)
+                XCTAssertNil(session.defaults.plannedCaptureCount)
+                try f.layout.ensureSessionDirs(session.id)
+                let originalBytes = try png(red: 1, blue: 0)
+                let otherBytes = try png(red: 0, blue: 1)
+                XCTAssertNotEqual(Hashing.sha256Hex(originalBytes), Hashing.sha256Hex(otherBytes))
+                let requestID = IDFactory.new()
+                let path = "Sessions/\(session.id)/Originals/probe.png"
+                let file = try f.layout.absoluteURL(forRelativePath: path)
+                let payload = SafetySaveService.SavePhotoIntentPayload(sessionID: session.id,
+                    captureIndex: 1, requestID: requestID, intendedRelativePath: path,
+                    tempRelativePath: path + ".partial", sha256: Hashing.sha256Hex(originalBytes))
+                XCTAssertNil(payload.resetCropSnapshotID)
+                let intent = try f.trashRepo.createIntent(opType: "savePhoto", rootID: session.id,
+                    payloadJSON: String(decoding: JSONEncoder().encode(payload), as: UTF8.self))
+                try originalBytes.write(to: file)
+                let revision = try f.sessions.commitPhoto(sessionID: session.id, captureIndex: 1,
+                    requestID: requestID, relativePath: path, sha256: payload.sha256,
+                    width: 32, height: 48, orientation: 1, codec: "png", colorProfile: nil)
+                if replaceBytes { try otherBytes.write(to: file) }
+                let actualBytes = try Data(contentsOf: file)
+                XCTAssertNotNil(CGImage.createFrom(data: actualBytes), "Replacement remains a valid image")
+                var verificationFailed = false
+                do { _ = try f.sessions.verifiedPhotoImage(revision) }
+                catch { verificationFailed = true }
+                let recovery = RecoveryService(db: f.db, layout: f.layout, sessions: f.sessions,
+                    trashRepo: f.trashRepo, trashService: f.trash)
+                let report = await recovery.reconcileIntents()
+                let actualStatus = try XCTUnwrap(f.trashRepo.getIntent(id: intent.id)).status
+                let violations = try f.db.foreignKeyCheck()
+                try emit([
+                    "probe": "framed_committed_recovery", "repetition": repetition,
+                    "replacedBytes": replaceBytes, "payloadSHA": payload.sha256,
+                    "actualSHA": Hashing.sha256Hex(actualBytes),
+                    "verifiedPhotoImageFailed": verificationFailed,
+                    "reportCommittedIntents": report.committedIntents,
+                    "reportIssues": report.issues, "reportHasProblems": report.hasProblems,
+                    "intentStatus": actualStatus.rawValue,
+                    "foreignKeyViolations": violations
+                ])
+                XCTAssertEqual(verificationFailed, replaceBytes)
+                XCTAssertEqual(report.committedIntents, replaceBytes ? 0 : 1)
+                XCTAssertEqual(report.hasProblems, replaceBytes)
+                XCTAssertEqual(report.issues.isEmpty, !replaceBytes)
+                XCTAssertEqual(actualStatus, replaceBytes ? .failed : .committed)
+                XCTAssertEqual(try Data(contentsOf: file), actualBytes)
+                XCTAssertTrue(violations.isEmpty)
+                XCTAssertNil(try f.db.integrityCheck())
+            }
+        }
+    }
+
+    func testQA02CompletedBootIsNotRepeatedByNewWindow() async throws {
+        let env = AppEnvironment(inMemory: true)
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first)
+        let snapshot = try env.frames.createSnapshot(frameID: frame.id)
+        let session = try env.sessions.createSession(snapshot: snapshot, mode: .manual,
+            cameraID: nil, defaults: env.settings.sessionDefaultsSnapshot())
+        await env.boot()
+        XCTAssertEqual(try env.sessions.getSession(id: session.id)?.status, .inProgress)
+    }
+
+    func testQA02FailedBootDefersCleanupAndCanRetry() async throws {
+        let env = AppEnvironment(inMemory: true)
+        try env.db.run("CREATE TRIGGER qa_seed_version_fail BEFORE INSERT ON app_state WHEN NEW.key='seedVersion' BEGIN SELECT RAISE(ABORT, 'QA seed version failure'); END")
+        await env.boot()
+        XCTAssertFalse(env.trashScheduler.isRunning)
+        try env.db.run("DROP TRIGGER qa_seed_version_fail")
+        await env.boot()
+        XCTAssertTrue(env.trashScheduler.isRunning)
+        XCTAssertEqual(try env.frames.listReadyFrames().count, 9)
+    }
+
+    func testV05RecoveryRetainsPendingFinalAfterDatabaseFailure() async throws {
+        let env = AppEnvironment(inMemory: true)
+        await env.boot()
+        let frame = try XCTUnwrap(env.frames.listReadyFrames().first)
+        let snapshot = try env.frames.createSnapshot(frameID: frame.id)
+        let session = try env.sessions.createSession(snapshot: snapshot, mode: .manual,
+            cameraID: nil, defaults: env.settings.sessionDefaultsSnapshot())
+        try env.layout.ensureSessionDirs(session.id)
+        let bytes = try png(red: 1, blue: 0)
+        let path = "Sessions/\(session.id)/Originals/pending.png"
+        let payload = SafetySaveService.SavePhotoIntentPayload(sessionID: session.id, captureIndex: 1,
+            requestID: IDFactory.new(), intendedRelativePath: path, tempRelativePath: path + ".partial",
+            sha256: Hashing.sha256Hex(bytes))
+        let intent = try env.trashRepo.createIntent(opType: "savePhoto", rootID: session.id,
+            payloadJSON: String(decoding: JSONEncoder().encode(payload), as: UTF8.self))
+        let file = try env.layout.absoluteURL(forRelativePath: path)
+        try bytes.write(to: file)
+        try env.db.run("CREATE TRIGGER qa_commit_fail BEFORE INSERT ON photo_revisions BEGIN SELECT RAISE(ABORT, 'QA commit failure'); END")
+        let recovery = RecoveryService(db: env.db, layout: env.layout, sessions: env.sessions,
+            trashRepo: env.trashRepo, trashService: env.trashService)
+        let failed = await recovery.runOnLaunch()
+        XCTAssertFalse(failed.issues.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(Hashing.sha256Hex(fileURL: file), payload.sha256)
+        XCTAssertNotEqual(try env.trashRepo.getIntent(id: intent.id)?.status, .failed)
+        try env.db.run("DROP TRIGGER qa_commit_fail")
+        let retried = await recovery.runOnLaunch()
+        XCTAssertEqual(retried.committedIntents, 1)
+        XCTAssertEqual(try env.trashRepo.getIntent(id: intent.id)?.status, .committed)
+    }
 }

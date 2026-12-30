@@ -642,12 +642,23 @@ public final class FrameRepository: @unchecked Sendable {
         }
     }
 
-    public static func uniqueName(base: String, existing: [String]) -> String {
+    public static func uniqueName(base: String, existing: [String], maxLength: Int? = nil) -> String {
+        func bounded(_ value: String, reserving suffix: String = "") -> String {
+            guard let maxLength else { return value + suffix }
+            var used = 0
+            let budget = max(0, maxLength - suffix.unicodeScalars.count)
+            let prefix = value.prefix { character in
+                used += character.unicodeScalars.count
+                return used <= budget
+            }
+            return String(prefix) + suffix
+        }
         let lower = Set(existing.map { $0.lowercased() })
-        if !lower.contains(base.lowercased()) { return base }
+        let initial = bounded(base)
+        if !lower.contains(initial.lowercased()) { return initial }
         var n = 1
-        while lower.contains("\(base) (\(n))".lowercased()) { n += 1 }
-        return "\(base) (\(n))"
+        while lower.contains(bounded(base, reserving: " (\(n))").lowercased()) { n += 1 }
+        return bounded(base, reserving: " (\(n))")
     }
 
     // MARK: - Snapshot (§6.5)

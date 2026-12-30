@@ -57,6 +57,8 @@ public final class AppEnvironment: ObservableObject {
     public var pendingPackURL: URL?
     @Published public var retakeSessionID: String?
     @Published public var launchError: AppError? = nil
+    private var bootTask: Task<Bool, Never>?
+    private var hasBooted = false
     @Published public var showLeaveCaptureConfirmation = false
     @Published public var showFrameEditorLeaveConfirmation = false
     public var frameEditorHasChanges = false
@@ -373,9 +375,24 @@ public final class AppEnvironment: ObservableObject {
 
     /// Khởi động theo §3.1: migration xong → seed → recovery → dọn rác (ưu tiên thấp) → banner.
     public func boot() async {
+        guard !hasBooted else { return }
+        if let bootTask {
+            _ = await bootTask.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return false }
+            return await self.performBoot()
+        }
+        bootTask = task
+        hasBooted = await task.value
+        bootTask = nil
+    }
+
+    private func performBoot() async -> Bool {
         guard launchError == nil else {
             Log.app.warning("Bỏ qua boot vì launchError: \(String(describing: self.launchError))")
-            return
+            return false
         }
         // 3.1.2: recovery trước khi phân loại; không tự dọn file ảnh nguồn chưa phân loại
         let recovery = RecoveryService(db: db, layout: layout, sessions: sessions,
@@ -393,17 +410,20 @@ public final class AppEnvironment: ObservableObject {
             report.issues += result.unresolved.map { "Cần kiểm tra ánh xạ ảnh của phiên \($0)" }
         } catch {
             report.issues.append("Không thể kiểm tra ánh xạ ảnh: \(error.localizedDescription)")
+            report.canStartCleanup = false
         }
-        recoveryReport = report
         // 3.1.3: seed khung và preset tích hợp (idempotent)
         do {
             try FrameSeeder.seedIfNeeded(db: db, frameRepo: frames, presetRepo: presets, assets: assets)
             EventBus.shared.post(.frameLibraryChanged(frameID: nil))
         } catch {
             Log.app.error("Seed lỗi: \(error.localizedDescription, privacy: .public)")
+            report.issues.append("Không hoàn tất được khởi tạo khung: \(error.localizedDescription)")
+            report.canStartCleanup = false
         }
+        recoveryReport = report
         // 3.1.4: dọn Thùng rác sau khi dữ liệu sẵn sàng, không block UI
-        trashScheduler.start()
+        if report.canStartCleanup { trashScheduler.start() }
         // Dọn thumbnail cũ (>30 ngày) nền — cache có thể tạo lại, không thuộc vòng đời Trash (§10.5)
         let thumbStore = thumbnails
         Task.detached(priority: .utility) {
@@ -421,6 +441,7 @@ public final class AppEnvironment: ObservableObject {
                       kind: report.issues.isEmpty ? .info : .warning)
         }
         EventBus.shared.post(.recoveryCompleted(issues: report.issues.count))
+        return report.canStartCleanup
     }
 
     @discardableResult
