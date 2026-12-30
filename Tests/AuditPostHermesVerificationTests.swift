@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 import CoreGraphics
+import Darwin
 @testable import OpenPhotobooth
 
 @MainActor
@@ -229,6 +230,42 @@ final class AuditPostHermesVerificationTests: XCTestCase {
         XCTAssertThrowsError(try ZipArchive.extract(data: bytes, entry: entry, maxUncompressedBytes: 10_000_000))
     }
 
+    func testV04StoredEntryRejectsOversizedCopyBeforeAllocation() throws {
+        // Bounded 64MiB input: declared output is one byte, never a valid stored entry.
+        var bytes = Data(repeating: 0xa5, count: 30 + 64 * 1024 * 1024)
+        bytes.replaceSubrange(0..<4, with: [0x50, 0x4b, 0x03, 0x04])
+        bytes.replaceSubrange(26..<30, with: [0,0,0,0])
+        let entry = ZipArchive.CentralEntry(name: "manifest.json", method: 0, crc32: 0,
+            compressedSize: UInt32(bytes.count - 30), uncompressedSize: 1,
+            localHeaderOffset: 0, externalAttributes: 0)
+        var before = rusage(); var after = rusage()
+        XCTAssertEqual(getrusage(RUSAGE_SELF, &before), 0)
+        XCTAssertThrowsError(try ZipArchive.extract(data: bytes, entry: entry, maxUncompressedBytes: 1))
+        XCTAssertEqual(getrusage(RUSAGE_SELF, &after), 0)
+        let growth = after.ru_maxrss - before.ru_maxrss
+        print("V04 invalid stored entry peak RSS growth bytes: \(growth)")
+        XCTAssertLessThan(growth, 8 * 1024 * 1024, "Reject inconsistent method0 sizes before copying the compressed payload")
+    }
+
+    func testV04FinitePackReadKeepsMainQueueResponsiveAndRejectsBeforeWrite() async throws {
+        let env = AppEnvironment(inMemory: true)
+        let file = env.layout.rootURL.appendingPathComponent("bounded-invalid.photoframepack")
+        try await Task.detached { try Data(repeating: 0, count: 96 * 1024 * 1024).write(to: file) }.value
+        defer { try? FileManager.default.removeItem(at: file) }
+        let vm = FramePackImportViewModel(env: env)
+        let probe = MainQueueGapProbe()
+        probe.start()
+        defer { probe.stop() }
+        try await Task.sleep(for: .milliseconds(40))
+        await vm.loadAndValidate(url: file)
+        try await Task.sleep(for: .milliseconds(40))
+        print("V04 bounded96MiB pack main queue max gap ms: \(probe.maxGapMilliseconds)")
+        XCTAssertLessThanOrEqual(probe.maxGapMilliseconds, 100)
+        guard case .failedBeforeWrite = vm.phase else { return XCTFail("Malformed pack must fail before import") }
+        XCTAssertEqual(try env.db.scalarInt("SELECT COUNT(*) FROM frames"), 0)
+        XCTAssertEqual(try env.db.scalarInt("SELECT COUNT(*) FROM asset_references"), 0)
+    }
+
     func testV16ExportRejects301FramesAndLeavesLibraryUnchanged() throws {
         let env = AppEnvironment(inMemory: true)
         var ids: [String] = []
@@ -310,6 +347,78 @@ final class AuditPostHermesVerificationTests: XCTestCase {
         XCTAssertEqual(restored["name"].stringValue, String(name.prefix(75)) + " (10)")
         XCTAssertEqual(restored["name"].stringValue.unicodeScalars.count, 80)
         XCTAssertNil(try env.trashRepo.getItem(id: item.id))
+    }
+
+    func testHF3RetakeSaveSafePointsClearCompletedRetryContext() async throws {
+        for hold in [false, true] {
+            let env = AppEnvironment(inMemory: true, camera: FakeCameraService())
+            let frame = try env.frames.createConfiguredFrame(name: "Retake safe point", categoryID: nil,
+                draft: FrameRevision(frameID: "", revisionNo: 1, canvasWidth: 512, canvasHeight: 768),
+                slots: (1...3).map { FrameSlot(captureIndex: $0, x: 0.1, y: Double($0 - 1) * 0.3,
+                    width: 0.8, height: 0.25) }, stagedOwnerID: IDFactory.new())
+            let snapshot = try env.frames.createSnapshot(frameID: frame.id)
+            let session = try env.sessions.createSession(snapshot: snapshot, mode: .manual, cameraID: nil,
+                defaults: env.settings.sessionDefaultsSnapshot(), countdownSeconds: 0)
+            let bytes = try ExportService.encode(cg: CGImage.createBlank(), format: .png, quality: 95)
+            for index in 1...2 {
+                _ = try await env.safetySave.savePhoto(sessionID: session.id, captureIndex: index,
+                    payloadData: bytes, requestID: "seed-\(index)", width: 8, height: 8,
+                    orientation: 1, codec: "png", colorProfile: nil)
+            }
+            let before = try XCTUnwrap(env.sessions.getDetail(sessionID: session.id))
+            XCTAssertTrue(env.engine.adoptSession(record: before.session, snapshot: snapshot,
+                committed: before.currentRevisions(), forReview: true))
+            try env.engine.beginRetake(index: 1)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while env.engine.state != .capturing(captureIndex: 1, kind: .retake),
+                  env.engine.state != .persisting(captureIndex: 1, kind: .retake),
+                  ContinuousClock.now < deadline { await Task.yield() }
+            XCTAssertTrue(env.engine.state == .capturing(captureIndex: 1, kind: .retake) ||
+                          env.engine.state == .persisting(captureIndex: 1, kind: .retake))
+            if hold { env.engine.holdAtSafePoint() } else { env.engine.pause() }
+            while env.engine.committedShots[1]?.revisionNo != 2 && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(env.engine.committedShots[1]?.revisionNo, 2)
+            if hold { env.engine.releaseSafePointHold() }
+            let after = try XCTUnwrap(env.sessions.getDetail(sessionID: session.id))
+            XCTAssertTrue(env.engine.adoptSession(record: after.session, snapshot: snapshot,
+                committed: after.currentRevisions(), forReview: false))
+            XCTAssertTrue(env.engine.canCancelSession, "Saved retake must not leave a retry context after \(hold ? "navigation hold" : "pause")")
+            env.engine.keepSessionAndExit()
+        }
+    }
+
+    func testCropRetryFailureRetainsErrorAndDraftWithoutStuckSavingState() async throws {
+        let env = AppEnvironment(inMemory: true)
+        let frame = try env.frames.createConfiguredFrame(name: "Crop failure", categoryID: nil,
+            draft: FrameRevision(frameID: "", revisionNo: 1, canvasWidth: 512, canvasHeight: 768),
+            slots: [FrameSlot(captureIndex: 1, x: 0, y: 0, width: 1, height: 1)], stagedOwnerID: IDFactory.new())
+        let snapshot = try env.frames.createSnapshot(frameID: frame.id)
+        let session = try env.sessions.createSession(snapshot: snapshot, mode: .manual,
+            cameraID: nil, defaults: env.settings.sessionDefaultsSnapshot())
+        let bytes = try ExportService.encode(cg: CGImage.createBlank(), format: .png, quality: 95)
+        _ = try await env.safetySave.savePhoto(sessionID: session.id, captureIndex: 1,
+            payloadData: bytes, requestID: "crop-source", width: 8, height: 8,
+            orientation: 1, codec: "png", colorProfile: nil)
+        let vm = ReviewViewModel(env: env)
+        let loaded = await vm.load(sessionID: session.id)
+        XCTAssertTrue(loaded)
+        vm.setCropMode(.fill)
+        try env.db.run("CREATE TRIGGER qa_crop_retry_fail BEFORE UPDATE ON slot_placements BEGIN SELECT RAISE(ABORT,'QA crop retry failure'); END")
+        vm.updatePlacement(scale: 1.2, isFinal: true)
+        XCTAssertNotNil(vm.saveErrorMessage)
+        await vm.retrySave()
+        XCTAssertNotNil(vm.saveErrorMessage, "Failed retry must leave the existing retry control visible")
+        XCTAssertTrue(vm.hasPendingEdits)
+        XCTAssertFalse(vm.isSaving, "No write is in flight after a failed synchronous flush")
+        try env.db.run("DROP TRIGGER qa_crop_retry_fail")
+        await vm.retrySave()
+        XCTAssertFalse(vm.hasPendingEdits)
+        XCTAssertFalse(vm.isSaving)
+        XCTAssertNil(vm.saveErrorMessage)
+        let detail = try XCTUnwrap(env.sessions.getDetail(sessionID: session.id))
+        XCTAssertEqual(detail.placements[snapshot.slots[0].id]?.scale, 1.2)
     }
 }
 

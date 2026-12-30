@@ -916,6 +916,7 @@ public final class CaptureEngine: ObservableObject {
                 resetCropSnapshotID: kind == .retake && !pendingRetakeKeepCrop ? snap.id : nil,
                 parentToken: sessionLockToken)
             pendingPhoto = nil
+            lastShotContext = nil
             if kind == .retake { pendingRetakeKeepCrop = false }
             committedShots[index] = revision
             EventBus.shared.post(.shotCommitted(sessionID: session.id, captureIndex: index, photoRevisionID: revision.id))
@@ -989,7 +990,6 @@ public final class CaptureEngine: ObservableObject {
 
     private func continueAfterSavedShot(kind: ShotKind) {
         guard let session else { return }
-        lastShotContext = nil
         let currentStatus = (try? sessions.getSession(id: session.id))?.status ?? session.status
         if allShotsCommitted {
             if currentStatus != .completed {

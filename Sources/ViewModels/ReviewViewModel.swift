@@ -1072,6 +1072,7 @@ public final class ReviewViewModel: ObservableObject {
                     }
                 } catch {
                     allSucceeded = false
+                    saveErrorMessage = "Không lưu được vị trí"
                     Log.store.error("Failed to flush placement: \(error)")
                 }
             }
@@ -1100,7 +1101,10 @@ public final class ReviewViewModel: ObservableObject {
 
         if hadPending { redoStack.removeAll() }
         updateUndoRedoState()
-        isSaving = !pendingPlacements.isEmpty || !pendingOverrides.isEmpty
+        // Debouncers are cancelled and all writes above have returned.
+        // Failed drafts remain retryable; they are not writes still in flight.
+        isSaving = false
+        if allSucceeded { saveErrorMessage = nil }
 
         if let fresh = try? env.sessions.getDetail(sessionID: sessionID) {
             self.detail = fresh

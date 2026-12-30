@@ -128,6 +128,9 @@ public enum ZipArchive {
         guard Int(entry.uncompressedSize) <= ResourceLimits.maxPackUncompressedBytes else {
             throw AppError.unsafeFramePack("Entry vượt 1GB")
         }
+        guard entry.method != 0 || entry.compressedSize == entry.uncompressedSize else {
+            throw AppError.unsafeFramePack("Kích thước entry không nén bị lệch")
+        }
         let off = Int(entry.localHeaderOffset)
         guard off + 30 <= data.count, data.readU32(at: off) == 0x04034b50 else {
             throw AppError.unsafeFramePack("Local header hỏng")

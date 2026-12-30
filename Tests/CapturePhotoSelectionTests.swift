@@ -514,6 +514,10 @@ final class CaptureLayoutRegressionTests: XCTestCase {
         let grid = try XCTUnwrap(frames.first { $0.name == "Lưới 4 ảnh" })
         let stripRevisionID = try XCTUnwrap(strip.currentRevisionID)
         let gridRevisionID = try XCTUnwrap(grid.currentRevisionID)
+        // Legacy seed created an empty revision 1, then the ready revision 2.
+        // The atomic seeder now starts at 1; this fixture models the old library.
+        try env.db.run("UPDATE frame_revisions SET revision_no=2 WHERE id IN (?,?)",
+                       [.text(stripRevisionID), .text(gridRevisionID)])
         let legacyPNG = FrameSeeder.renderBackground(width: 1200, height: 1800)
         let legacy = try env.assets.store(data: legacyPNG, mediaType: "image/png", purpose: "foreground",
                                           ownerType: "frame_revision", ownerID: stripRevisionID)
